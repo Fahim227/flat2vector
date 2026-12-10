@@ -82,3 +82,16 @@ async def test_signed_url_fetches_same_bytes(storage: R2Storage) -> None:
     await storage.put("signed/a.bin", b"payload-123", "application/octet-stream")
     url = storage.signed_url("signed/a.bin", ttl_seconds=60)
     assert await asyncio.to_thread(_fetch, url) == (200, b"payload-123")
+
+
+async def test_download_name_sets_content_disposition(storage: R2Storage) -> None:
+    await storage.put("dl/vector.svg", b"<svg/>", "image/svg+xml")
+    url = storage.signed_url("dl/vector.svg", ttl_seconds=60, download_name="job_abc.svg")
+
+    def fetch_headers() -> tuple[str | None, str | None]:
+        with urllib.request.urlopen(url, timeout=10) as response:
+            return response.headers["Content-Disposition"], response.headers["Content-Type"]
+
+    disposition, content_type = await asyncio.to_thread(fetch_headers)
+    assert disposition == 'attachment; filename="job_abc.svg"'
+    assert content_type == "image/svg+xml"

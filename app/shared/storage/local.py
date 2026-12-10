@@ -41,5 +41,5 @@ class LocalStorage:
         except FileNotFoundError as exc:
             raise ObjectNotFound(key) from exc
 
-    def signed_url(self, key: str, ttl_seconds: int = 900) -> str:
+    def signed_url(self, key: str, ttl_seconds: int = 900, *, download_name: str | None = None) -> str:
         return self._path(key).as_uri()

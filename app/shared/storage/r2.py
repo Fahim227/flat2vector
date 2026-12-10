@@ -37,7 +37,8 @@ class R2Storage:
         response = self._client.get_object(Bucket=self._bucket, Key=key)
         return response["Body"].read()
 
-    def signed_url(self, key: str, ttl_seconds: int = 900) -> str:
-        return self._client.generate_presigned_url(
-            "get_object", Params={"Bucket": self._bucket, "Key": key}, ExpiresIn=ttl_seconds
-        )
+    def signed_url(self, key: str, ttl_seconds: int = 900, *, download_name: str | None = None) -> str:
+        params = {"Bucket": self._bucket, "Key": key}
+        if download_name is not None:
+            params["ResponseContentDisposition"] = f'attachment; filename="{download_name}"'
+        return self._client.generate_presigned_url("get_object", Params=params, ExpiresIn=ttl_seconds)

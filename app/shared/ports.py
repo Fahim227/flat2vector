@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from datetime import datetime
 from types import TracebackType
 from typing import Protocol, Self
@@ -18,8 +19,11 @@ class ObjectStorage(Protocol):
 
 
 class UrlSigner(Protocol):
-    def signed_url(self, key: str, ttl_seconds: int = 900) -> str:
-        """Return a time-limited URL for ``key``. No I/O."""
+    def signed_url(self, key: str, ttl_seconds: int = 900, *, download_name: str | None = None) -> str:
+        """Return a time-limited URL for ``key``. No I/O.
+
+        With ``download_name`` the store answers ``Content-Disposition: attachment; filename="<name>"``.
+        """
         ...
 
 
@@ -46,3 +50,7 @@ class UnitOfWork(Protocol):
     ) -> None: ...
 
     async def commit(self) -> None: ...
+
+    def after_commit(self, fn: Callable[[], None]) -> None:
+        """Run ``fn`` after a successful commit (never when the commit fails or is not reached)."""
+        ...

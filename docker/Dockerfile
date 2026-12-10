@@ -8,6 +8,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 COPY app ./app
 COPY migrations ./migrations
 COPY alembic.ini ./
+COPY sketch2vector_v3.py ./
 
 FROM python:3.12-slim
 RUN useradd --system --uid 10001 app

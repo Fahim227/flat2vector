@@ -11,10 +11,13 @@ dependencies = [
     "celery[redis]>=5.7.0",
     "fastapi>=0.166.0",
     "gunicorn>=27.0.1",
+    "numpy>=2.5.5",
+    "opencv-python-headless>=5.1.0.95",
     "pillow>=13.0.0",
     "pydantic-settings>=2.16.4",
     "python-multipart>=0.0.34",
     "redis>=8.2.0",
+    "scikit-image>=0.26.0",
     "sqlalchemy[asyncio]>=2.1.10",
     "structlog>=26.1.0",
     "uvicorn[standard]>=0.56.0",
@@ -23,6 +26,7 @@ dependencies = [
 [dependency-groups]
 dev = [
     "boto3-stubs[s3]>=1.44.22",
+    "cairosvg>=2.9.1",
     "celery-types>=0.26.0",
     "httpx>=0.29.0",
     "import-linter>=2.17",
@@ -64,6 +68,18 @@ root_package = "app"
 name = "Features don't import each other (the jobs core is allowed)"
 type = "independence"
 modules = ["app.features.uploads", "app.features.vector_jobs", "app.features.sketch_jobs", "app.features.maintenance"]
+ignore_imports = [
+    "app.features.uploads.api -> app.container",
+    "app.features.vector_jobs.api -> app.container",
+    "app.features.vector_jobs.tasks -> app.container",
+]
+
+[[tool.importlinter.contracts]]
+name = "The jobs core imports no other feature"
+type = "forbidden"
+source_modules = ["app.features.jobs"]
+forbidden_modules = ["app.features.uploads", "app.features.vector_jobs", "app.features.sketch_jobs", "app.features.maintenance"]
+ignore_imports = ["app.features.jobs.api -> app.container"]
 
 [[tool.importlinter.contracts]]
 name = "Shared kernel imports no feature"

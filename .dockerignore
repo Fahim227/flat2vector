@@ -17,5 +17,6 @@ packages
 *.png
 *.svg
 sketch2vector*.py
+!sketch2vector_v3.py
 requirements.txt
 Flat to Vector*

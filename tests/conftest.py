@@ -23,6 +23,7 @@ ENV_VARS = (
     "IP_HASH_SECRET",
     "FILE_TTL_HOURS",
     "LOCAL_STORAGE_DIR",
+    "VECTORIZER_SCRIPT",
     "CORS_ORIGINS",
     "ENV",
     "LOG_LEVEL",

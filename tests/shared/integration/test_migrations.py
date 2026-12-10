@@ -46,6 +46,15 @@ def _uploads_schema(insp: Inspector) -> tuple[bool, dict[str, bool], list[str]]:
     return True, nullable, indexes
 
 
+def _jobs_schema(insp: Inspector) -> tuple[bool, dict[str, bool], list[str], list[tuple[str, str]]]:
+    if not insp.has_table("jobs"):
+        return False, {}, [], []
+    nullable = {c["name"]: bool(c["nullable"]) for c in insp.get_columns("jobs")}
+    indexes = [str(i["name"]) for i in insp.get_indexes("jobs")]
+    fks = [(str(f["name"]), str(f["referred_table"])) for f in insp.get_foreign_keys("jobs")]
+    return True, nullable, indexes, fks
+
+
 async def test_upgrade_head_then_downgrade_base(database_url: str, env: Callable[..., None]) -> None:
     env(
         DATABASE_URL=database_url,
@@ -61,6 +70,28 @@ async def test_upgrade_head_then_downgrade_base(database_url: str, env: Callable
     assert not any(nullable.values())  # every column is NOT NULL
     assert "ix_uploads_expires_at" in indexes
 
+    exists, nullable, indexes, fks = await _inspect(database_url, _jobs_schema)
+    assert exists
+    assert {name for name, null in nullable.items() if null} == {
+        "stage",
+        "sketch_option_id",
+        "result",
+        "error_code",
+        "error_detail",
+        "idempotency_key",
+        "started_at",
+        "finished_at",
+    }
+    assert set(nullable) >= {"id", "type", "status", "progress", "upload_id", "params", "attempts"}
+    assert {
+        "ix_jobs_status_created_at",
+        "ix_jobs_expires_at",
+        "ix_jobs_client_ip_hash_idempotency_key",
+    } <= set(indexes)
+    assert fks == [("fk_jobs_upload_id_uploads", "uploads")]
+
     await asyncio.to_thread(command.downgrade, cfg, "base")
     exists, _, _ = await _inspect(database_url, _uploads_schema)
+    assert not exists
+    exists, _, _, _ = await _inspect(database_url, _jobs_schema)
     assert not exists

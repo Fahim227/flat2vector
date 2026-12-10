@@ -7,6 +7,8 @@ QUEUE_AI = "ai"
 QUEUE_VECTOR = "vector"
 QUEUE_MAINTENANCE = "maintenance"
 
+TASK_VECTOR_RUN = "vector.run"
+
 
 def create_celery(settings: Settings) -> Celery:
     app = Celery("flat2vector")
@@ -14,7 +16,7 @@ def create_celery(settings: Settings) -> Celery:
         broker_url=settings.redis_url,
         result_backend=settings.redis_url,
         task_queues=(Queue(QUEUE_AI), Queue(QUEUE_VECTOR), Queue(QUEUE_MAINTENANCE)),
-        include=["app.features.meta.tasks"],
+        include=["app.features.meta.tasks", "app.features.vector_jobs.tasks"],
         task_serializer="json",
         result_serializer="json",
         accept_content=["json"],

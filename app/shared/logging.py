@@ -1,4 +1,5 @@
 import logging
+import re
 import sys
 from contextvars import ContextVar
 from typing import TextIO
@@ -7,6 +8,8 @@ import structlog
 from structlog.typing import EventDict, WrappedLogger
 
 from app.shared.config import Settings
+
+VALID_REQUEST_ID = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
 request_id: ContextVar[str | None] = ContextVar("request_id", default=None)
 

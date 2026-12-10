@@ -1,0 +1,110 @@
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import ForeignKey, Index, SmallInteger, Text
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.types import DateTime
+
+from app.features.jobs.domain import Job, JobError, JobType
+from app.features.jobs.state_machine import JobStatus
+from app.shared.db.base import Base
+from app.shared.db.uow import SqlUnitOfWork
+
+
+class JobRow(Base):
+    __tablename__ = "jobs"
+    __table_args__ = (
+        Index("ix_jobs_status_created_at", "status", "created_at"),
+        Index("ix_jobs_client_ip_hash_idempotency_key", "client_ip_hash", "idempotency_key", unique=True),
+    )
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    type: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(Text)
+    stage: Mapped[str | None] = mapped_column(Text)
+    progress: Mapped[int] = mapped_column(SmallInteger)
+    # The FK needs UploadRow in the same metadata; the container and migrations/env.py import both.
+    upload_id: Mapped[str] = mapped_column(Text, ForeignKey("uploads.id"))
+    sketch_option_id: Mapped[str | None] = mapped_column(Text)  # FK arrives in B5
+    params: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    result: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    error_code: Mapped[str | None] = mapped_column(Text)
+    error_detail: Mapped[str | None] = mapped_column(Text)
+    attempts: Mapped[int] = mapped_column(SmallInteger)
+    idempotency_key: Mapped[str | None] = mapped_column(Text)
+    client_ip_hash: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+def _to_row(job: Job) -> JobRow:
+    return JobRow(
+        id=job.id,
+        type=job.type.value,
+        status=job.status.value,
+        stage=job.stage,
+        progress=job.progress,
+        upload_id=job.upload_id,
+        sketch_option_id=job.sketch_option_id,
+        params=job.params,
+        result=job.result,
+        error_code=job.error.code if job.error else None,
+        error_detail=job.error.detail if job.error else None,
+        attempts=job.attempts,
+        idempotency_key=job.idempotency_key,
+        client_ip_hash=job.client_ip_hash,
+        created_at=job.created_at,
+        started_at=job.started_at,
+        finished_at=job.finished_at,
+        expires_at=job.expires_at,
+    )
+
+
+def _to_domain(row: JobRow) -> Job:
+    return Job(
+        id=row.id,
+        type=JobType(row.type),
+        status=JobStatus(row.status),
+        stage=row.stage,
+        progress=row.progress,
+        upload_id=row.upload_id,
+        params=row.params,
+        result=row.result,
+        error=JobError(row.error_code, row.error_detail or "") if row.error_code is not None else None,
+        attempts=row.attempts,
+        client_ip_hash=row.client_ip_hash,
+        created_at=row.created_at,
+        started_at=row.started_at,
+        finished_at=row.finished_at,
+        expires_at=row.expires_at,
+        sketch_option_id=row.sketch_option_id,
+        idempotency_key=row.idempotency_key,
+    )
+
+
+class SqlJobRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def add(self, job: Job) -> None:
+        self._session.add(_to_row(job))
+
+    async def get(self, job_id: str, *, for_update: bool = False) -> Job | None:
+        row = await self._session.get(JobRow, job_id, with_for_update=for_update)
+        return _to_domain(row) if row is not None else None
+
+    async def save(self, job: Job) -> None:
+        await self._session.merge(_to_row(job))
+
+
+class SqlJobsUnitOfWork(SqlUnitOfWork):
+    jobs: SqlJobRepository
+
+    async def __aenter__(self) -> "SqlJobsUnitOfWork":
+        await super().__aenter__()
+        self.jobs = SqlJobRepository(self.session)
+        return self

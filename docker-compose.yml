@@ -74,10 +74,19 @@ services:
   worker:
     <<: *app
     command:
-      ["celery", "-A", "app.workers.celery_app:celery_app", "worker", "-Q", "ai,vector,maintenance", "-c", "2", "--loglevel", "INFO"]
+      ["celery", "-A", "app.workers.celery_app:celery_app", "worker", "-Q", "ai,maintenance", "-c", "2", "--loglevel", "INFO"]
     healthcheck: { disable: true }  # the image HEALTHCHECK probes the API's /healthz
     depends_on:
       redis: { condition: service_healthy }
+
+  worker-vector:
+    <<: *app
+    command:
+      ["celery", "-A", "app.workers.celery_app:celery_app", "worker", "-Q", "vector", "-P", "prefork", "-c", "2", "--loglevel", "INFO"]
+    healthcheck: { disable: true }
+    depends_on:
+      redis: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
 
 volumes:
   pg: {}

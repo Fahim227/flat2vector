@@ -1,4 +1,3 @@
-import re
 import time
 from collections.abc import Callable
 
@@ -8,9 +7,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.shared.http.problem import problem_response
 from app.shared.ids import new_id
-from app.shared.logging import request_id
-
-_VALID_REQUEST_ID = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+from app.shared.logging import VALID_REQUEST_ID, request_id
 
 
 def _default_request_id() -> str:
@@ -32,7 +29,7 @@ class RequestIdMiddleware:
             if key == b"x-request-id":
                 incoming = value.decode("latin-1")
                 break
-        rid = incoming if _VALID_REQUEST_ID.fullmatch(incoming) else self.new_request_id()
+        rid = incoming if VALID_REQUEST_ID.fullmatch(incoming) else self.new_request_id()
         scope.setdefault("state", {})["request_id"] = rid
 
         status_code = 500
