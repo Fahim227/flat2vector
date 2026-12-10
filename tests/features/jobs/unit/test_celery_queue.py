@@ -2,6 +2,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from app.features.jobs.adapters import celery_queue
 from app.features.jobs.adapters.celery_queue import CeleryJobQueue
 from app.features.jobs.domain import Job, JobType
 from app.shared.logging import request_id
@@ -40,6 +41,19 @@ def test_no_header_without_request_id() -> None:
     assert celery.sent[0]["headers"] is None
 
 
-def test_unrouted_type_raises() -> None:
+def test_routes_sketch_job_to_the_ai_queue() -> None:
+    celery = FakeCelery()
+    token = request_id.set("req-9")
+    try:
+        CeleryJobQueue(celery).enqueue(_job(JobType.SKETCH))  # type: ignore[arg-type]
+    finally:
+        request_id.reset(token)
+    assert celery.sent == [
+        {"name": "sketch.run", "args": [JOB_ID], "queue": "ai", "headers": {"request_id": "req-9"}}
+    ]
+
+
+def test_unrouted_type_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(celery_queue, "_ROUTES", {})
     with pytest.raises(ValueError, match="sketch"):
         CeleryJobQueue(FakeCelery()).enqueue(_job(JobType.SKETCH))  # type: ignore[arg-type]

@@ -8,6 +8,7 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
+import app.features.sketch_jobs.adapters.sql_repository  # noqa: F401  (registers SketchOptionRow for the FK)
 from app.features.jobs.adapters.sql_repository import SqlJobsUnitOfWork
 from app.features.jobs.domain import Job, JobError, JobType
 from app.features.jobs.state_machine import JobStatus

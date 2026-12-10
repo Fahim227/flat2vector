@@ -15,15 +15,17 @@ from PIL import Image, ImageDraw
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from app.container import UploadSourceResolver
+from app.container import VectorSourceResolver
 from app.features.jobs.adapters.celery_queue import CeleryJobQueue
 from app.features.jobs.adapters.redis_progress_bus import RedisProgressBus
 from app.features.jobs.adapters.sql_repository import SqlJobsUnitOfWork
 from app.features.jobs.domain import ProgressEvent
 from app.features.jobs.service import JobEventsService, JobQueryService
 from app.features.jobs.state_machine import JobStatus
+from app.features.sketch_jobs.adapters.sql_repository import SqlSketchUnitOfWork
 from app.features.uploads.adapters.sql_repository import SqlUploadsUnitOfWork
 from app.features.uploads.domain import DeclaredKind, ImageKind, Upload
+from app.features.vector_jobs.domain import SourceRef
 from app.features.vector_jobs.service import CreateVectorJob, VectorJobService
 from app.shared.clock import SystemClock
 from app.shared.config import Settings
@@ -98,7 +100,9 @@ async def test_job_runs_through_real_worker_and_script(
     try:
         service = VectorJobService(
             uow=partial(SqlJobsUnitOfWork, factory),
-            resolver=UploadSourceResolver(partial(SqlUploadsUnitOfWork, factory), clock),
+            resolver=VectorSourceResolver(
+                partial(SqlUploadsUnitOfWork, factory), partial(SqlSketchUnitOfWork, factory), clock
+            ),
             queue=CeleryJobQueue(celery),
             ids=RandomIds(),
             clock=clock,
@@ -107,7 +111,9 @@ async def test_job_runs_through_real_worker_and_script(
         events_service = JobEventsService(
             JobQueryService(partial(SqlJobsUnitOfWork, factory), storage, clock), bus
         )
-        job = await service.create(CreateVectorJob(upload.id, "h" * 64))  # queued before any worker runs
+        job = await service.create(
+            CreateVectorJob(SourceRef.upload(upload.id), "h" * 64)
+        )  # queued before any worker runs
         events: list[ProgressEvent] = []
         async with bus.subscribe(job.id) as sub:
             with start_worker(celery, pool="solo", perform_ping_check=False, queues=[QUEUE_VECTOR]):

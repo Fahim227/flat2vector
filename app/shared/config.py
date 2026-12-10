@@ -41,6 +41,14 @@ class Settings(BaseSettings):
     cors_origins: Annotated[list[str], NoDecode] = []
     env: Literal["dev", "test", "production"] = "dev"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = Field("INFO", description="Root log level")
+    gemini_api_key: SecretStr | None = Field(
+        None, description="Google Gemini API key; empty = built-in fake sketches"
+    )
+    gemini_model: str = Field("gemini-2.5-flash-image", description="Gemini model for sketch images")
+    ai_enabled: bool = Field(False, description="Accept POST /v1/sketch-jobs (off until the B6 limits)")
+    ai_cost_per_image_usd: float = Field(
+        0.039, ge=0, description="Estimated cost of one generated image, for usage logs"
+    )
 
     @field_validator("database_url")
     @classmethod
@@ -66,12 +74,25 @@ class Settings(BaseSettings):
             raise ValueError("must be at least 32 characters")
         return value
 
+    @field_validator("gemini_api_key", mode="before")
+    @classmethod
+    def _empty_gemini_key_is_none(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
     @field_validator("cors_origins", mode="before")
     @classmethod
     def _split_cors_origins(cls, value: Any) -> Any:
         if isinstance(value, str):
             return [part.strip() for part in value.split(",") if part.strip()]
         return value
+
+    @model_validator(mode="after")
+    def _require_gemini_key_in_production(self) -> "Settings":
+        if self.env == "production" and self.ai_enabled and self.gemini_api_key is None:
+            raise ValueError("GEMINI_API_KEY is required when AI_ENABLED=true in production")
+        return self
 
     @model_validator(mode="after")
     def _require_r2_settings(self) -> "Settings":

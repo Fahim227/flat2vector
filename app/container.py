@@ -1,9 +1,12 @@
-from collections.abc import Callable
+import contextlib
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+import structlog
 from celery import Celery
 from fastapi import Request
 from redis.asyncio import Redis
@@ -21,17 +24,43 @@ from app.features.meta.adapters.checks import (
     WorkerCheck,
 )
 from app.features.meta.ports import HealthCheck
-from app.features.meta.schemas import ConfigOut, VectorOptionDefaultsOut, VectorOptionsConfigOut
+from app.features.meta.schemas import (
+    ConfigOut,
+    SketchJobsConfigOut,
+    VectorOptionDefaultsOut,
+    VectorOptionsConfigOut,
+)
 from app.features.meta.service import ReadinessService
 from app.features.meta.tasks import PING_QUEUE, PING_TASK_NAME
+from app.features.sketch_jobs.adapters.fake import FakeSketchGenerator
+from app.features.sketch_jobs.adapters.gemini import GeminiSketchGenerator
+from app.features.sketch_jobs.adapters.sql_repository import SqlSketchUnitOfWork
+from app.features.sketch_jobs.domain import (
+    ALL_GARMENTS,
+    ALL_STYLES,
+    OPTION_ID_RE,
+    PhotoSource,
+    SketchParams,
+    SketchStyle,
+)
+from app.features.sketch_jobs.ports import SketchGenerator
+from app.features.sketch_jobs.prompt import PromptBuilder
+from app.features.sketch_jobs.runner import SketchJobRunner
+from app.features.sketch_jobs.service import SketchJobService, SketchOptionQueryService
 from app.features.uploads.adapters.heuristic_classifier import HeuristicImageClassifier
 from app.features.uploads.adapters.sql_repository import SqlUploadsUnitOfWork
-from app.features.uploads.domain import UPLOAD_ID_RE
+from app.features.uploads.domain import UPLOAD_ID_RE, Upload
 from app.features.uploads.service import UploadService
 from app.features.uploads.validation import default_validators
 from app.features.vector_jobs.adapters.exporters import default_registry
 from app.features.vector_jobs.adapters.sketch2vector_cli import Sketch2VectorCli
-from app.features.vector_jobs.domain import ALL_FORMATS, SourceImage, VectorOptions
+from app.features.vector_jobs.domain import (
+    ALL_FORMATS,
+    SourceImage,
+    SourceKind,
+    SourceRef,
+    VectorOptions,
+)
 from app.features.vector_jobs.runner import VectorJobRunner
 from app.features.vector_jobs.service import VectorJobService
 from app.shared.clock import SystemClock
@@ -47,6 +76,8 @@ from app.workers.config import create_celery
 
 if TYPE_CHECKING:
     from mypy_boto3_s3 import S3Client
+
+log = structlog.get_logger(__name__)
 
 READINESS_CHECK_TIMEOUT_S = 2.0  # per check, enforced by ReadinessService and WorkerCheck
 
@@ -117,13 +148,22 @@ def get_readiness_service(request: Request) -> ReadinessService:
     return ReadinessService(checks, READINESS_CHECK_TIMEOUT_S)
 
 
-def get_app_config() -> ConfigOut:
+def get_app_config(request: Request) -> ConfigOut:
+    settings: Settings = request.app.state.settings
     defaults = VectorOptions().to_params()
+    sketch_defaults = SketchParams()
     return ConfigOut(
         vector_options=VectorOptionsConfigOut(
             defaults=VectorOptionDefaultsOut(**defaults),
             formats=[f.value for f in ALL_FORMATS],
-        )
+        ),
+        sketch_jobs=SketchJobsConfigOut(
+            enabled=settings.ai_enabled,
+            styles=[s.value for s in ALL_STYLES],
+            default_styles=[s.value for s in sketch_defaults.styles],
+            garment_types=[g.value for g in ALL_GARMENTS],
+            default_garment_type=sketch_defaults.garment.value,
+        ),
     )
 
 
@@ -142,21 +182,63 @@ def get_upload_service(request: Request) -> UploadService:
     )
 
 
-class UploadSourceResolver:
-    """Finds the stored image behind an upload id (the vector-jobs feature never imports uploads)."""
+async def _load_upload(
+    uow_factory: Callable[[], SqlUploadsUnitOfWork], clock: Clock, upload_id: str
+) -> Upload:
+    if not UPLOAD_ID_RE.fullmatch(upload_id):
+        raise NotFound("Upload not found")
+    async with uow_factory() as uow:
+        upload = await uow.uploads.get(upload_id)
+    if upload is None or upload.is_expired(clock.now()):
+        raise NotFound("Upload not found")
+    return upload
 
-    def __init__(self, uow: Callable[[], SqlUploadsUnitOfWork], clock: Clock) -> None:
-        self._uow = uow
+
+class VectorSourceResolver:
+    """Finds the stored image behind an upload or a sketch option (vector_jobs imports neither feature)."""
+
+    def __init__(
+        self,
+        uploads_uow: Callable[[], SqlUploadsUnitOfWork],
+        sketch_uow: Callable[[], SqlSketchUnitOfWork],
+        clock: Clock,
+    ) -> None:
+        self._uploads_uow = uploads_uow
+        self._sketch_uow = sketch_uow
         self._clock = clock
 
-    async def resolve(self, upload_id: str) -> SourceImage:
-        if not UPLOAD_ID_RE.fullmatch(upload_id):
-            raise NotFound("Upload not found")
-        async with self._uow() as uow:
-            upload = await uow.uploads.get(upload_id)
-        if upload is None or upload.is_expired(self._clock.now()):
-            raise NotFound("Upload not found")
-        return SourceImage(upload_id=upload.id, storage_key=upload.storage_key)
+    async def resolve(self, source: SourceRef) -> SourceImage:
+        if source.kind is SourceKind.UPLOAD:
+            upload = await _load_upload(self._uploads_uow, self._clock, source.id)
+            return SourceImage(upload_id=upload.id, storage_key=upload.storage_key)
+        if not OPTION_ID_RE.fullmatch(source.id):
+            raise NotFound("Sketch option not found")
+        async with self._sketch_uow() as uow:
+            option = await uow.options.get(source.id)
+            job = await uow.jobs.get(option.job_id) if option is not None else None
+        if option is None or job is None or job.is_expired(self._clock.now()):
+            raise NotFound("Sketch option not found")
+        return SourceImage(
+            upload_id=job.upload_id, storage_key=option.storage_key, sketch_option_id=option.id
+        )
+
+
+class PhotoSourceResolver:
+    """Finds the stored photo behind an upload id for the sketch-jobs feature."""
+
+    def __init__(self, uploads_uow: Callable[[], SqlUploadsUnitOfWork], clock: Clock) -> None:
+        self._uploads_uow = uploads_uow
+        self._clock = clock
+
+    async def resolve(self, upload_id: str) -> PhotoSource:
+        upload = await _load_upload(self._uploads_uow, self._clock, upload_id)
+        return PhotoSource(upload_id=upload.id, storage_key=upload.storage_key)
+
+
+def _vector_resolver(session_factory: async_sessionmaker[AsyncSession], clock: Clock) -> VectorSourceResolver:
+    return VectorSourceResolver(
+        partial(SqlUploadsUnitOfWork, session_factory), partial(SqlSketchUnitOfWork, session_factory), clock
+    )
 
 
 def get_vector_job_service(request: Request) -> VectorJobService:
@@ -165,11 +247,35 @@ def get_vector_job_service(request: Request) -> VectorJobService:
     clock = SystemClock()
     return VectorJobService(
         uow=partial(SqlJobsUnitOfWork, resources.session_factory),
-        resolver=UploadSourceResolver(partial(SqlUploadsUnitOfWork, resources.session_factory), clock),
+        resolver=_vector_resolver(resources.session_factory, clock),
         queue=CeleryJobQueue(resources.celery),
         ids=RandomIds(),
         clock=clock,
         ttl=timedelta(hours=settings.file_ttl_hours),
+    )
+
+
+def get_sketch_job_service(request: Request) -> SketchJobService:
+    resources: Resources = request.app.state.resources
+    settings: Settings = request.app.state.settings
+    clock = SystemClock()
+    return SketchJobService(
+        uow=partial(SqlSketchUnitOfWork, resources.session_factory),
+        photos=PhotoSourceResolver(partial(SqlUploadsUnitOfWork, resources.session_factory), clock),
+        queue=CeleryJobQueue(resources.celery),
+        ids=RandomIds(),
+        clock=clock,
+        ttl=timedelta(hours=settings.file_ttl_hours),
+        ai_enabled=settings.ai_enabled,
+    )
+
+
+def get_sketch_option_service(request: Request) -> SketchOptionQueryService:
+    resources: Resources = request.app.state.resources
+    return SketchOptionQueryService(
+        uow=partial(SqlSketchUnitOfWork, resources.session_factory),
+        signer=resources.storage,
+        clock=SystemClock(),
     )
 
 
@@ -191,27 +297,115 @@ def get_job_events_service(request: Request) -> JobEventsService:
     )
 
 
-async def run_vector_job(job_id: str) -> None:
+@asynccontextmanager
+async def _worker_scope(
+    settings: Settings,
+) -> AsyncIterator[tuple[async_sessionmaker[AsyncSession], R2Storage | LocalStorage, Redis]]:
     """One worker task. A fresh engine per task: no pooled connection crosses a fork or an event loop."""
-    settings = get_settings()
     engine = create_engine(settings, null_pool=True)
     storage, storage_s3 = _build_storage(settings)
     redis = Redis.from_url(settings.redis_url, socket_connect_timeout=1, socket_timeout=2)
     try:
-        session_factory = create_session_factory(engine)
-        clock = SystemClock()
-        runner = VectorJobRunner(
-            uow=partial(SqlJobsUnitOfWork, session_factory),
-            clock=clock,
-            bus=RedisProgressBus(redis),
-            resolver=UploadSourceResolver(partial(SqlUploadsUnitOfWork, session_factory), clock),
-            storage=storage,
-            vectorizer=Sketch2VectorCli(settings.vectorizer_script),
-            exporters=default_registry(),
-        )
-        await runner.run(job_id)
+        yield create_session_factory(engine), storage, redis
     finally:
         await redis.aclose()
         await engine.dispose()
         if storage_s3 is not None:
             storage_s3.close()
+
+
+async def run_vector_job(job_id: str) -> None:
+    settings = get_settings()
+    async with _worker_scope(settings) as (session_factory, storage, redis):
+        runner = VectorJobRunner(
+            uow=partial(SqlJobsUnitOfWork, session_factory),
+            clock=(clock := SystemClock()),
+            bus=RedisProgressBus(redis),
+            resolver=_vector_resolver(session_factory, clock),
+            storage=storage,
+            vectorizer=Sketch2VectorCli(settings.vectorizer_script),
+            exporters=default_registry(),
+        )
+        await runner.run(job_id)
+
+
+def build_sketch_generator(settings: Settings) -> tuple[SketchGenerator, float]:
+    """Gemini when a key is set, otherwise the built-in fake (free, no network)."""
+    if settings.gemini_api_key is not None:
+        generator = GeminiSketchGenerator.from_api_key(
+            settings.gemini_api_key.get_secret_value(), settings.gemini_model
+        )
+        return generator, settings.ai_cost_per_image_usd
+    log.warning("sketch_generator_fake")
+    return FakeSketchGenerator(), 0.0
+
+
+def _sketch_runner(
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+    storage: R2Storage | LocalStorage,
+    redis: Redis,
+    generator: SketchGenerator,
+    cost_per_image_usd: float,
+) -> SketchJobRunner:
+    return SketchJobRunner(
+        uow=partial(SqlSketchUnitOfWork, session_factory),
+        clock=(clock := SystemClock()),
+        bus=RedisProgressBus(redis),
+        photos=PhotoSourceResolver(partial(SqlUploadsUnitOfWork, session_factory), clock),
+        storage=storage,
+        generator=generator,
+        prompts=PromptBuilder(),
+        ids=RandomIds(),
+        cost_per_image_usd=cost_per_image_usd,
+    )
+
+
+async def _close_generator(generator: SketchGenerator) -> None:
+    close = getattr(generator, "aclose", None)  # the Gemini adapter closes the SDK's HTTP client
+    if close is not None:
+        with contextlib.suppress(Exception):
+            await close()
+
+
+async def start_sketch_job(job_id: str) -> list[str] | None:
+    settings = get_settings()
+    async with _worker_scope(settings) as (session_factory, storage, redis):
+        # `start` never calls the generator, so a throwaway fake keeps this step free of the SDK.
+        runner = _sketch_runner(settings, session_factory, storage, redis, FakeSketchGenerator(), 0.0)
+        styles = await runner.start(job_id)
+    return None if styles is None else [s.value for s in styles]
+
+
+async def run_sketch_style(job_id: str, style: str, *, attempt: int, final: bool) -> dict[str, Any]:
+    try:
+        sketch_style = SketchStyle(style)
+    except ValueError:
+        return {
+            "style": style,
+            "ok": False,
+            "option_id": None,
+            "error": "internal_error",
+            "calls": 0,
+            "retry": False,
+        }
+    settings = get_settings()
+    generator, cost = build_sketch_generator(settings)
+    try:
+        async with _worker_scope(settings) as (session_factory, storage, redis):
+            runner = _sketch_runner(settings, session_factory, storage, redis, generator, cost)
+            outcome = await runner.generate(job_id, sketch_style, attempt=attempt, final=final)
+        return outcome.to_dict()
+    finally:
+        await _close_generator(generator)
+
+
+async def finalize_sketch_job(job_id: str, results: list[Any]) -> None:
+    settings = get_settings()
+    generator, cost = build_sketch_generator(settings)  # finalize never calls it; only the price matters
+    try:
+        async with _worker_scope(settings) as (session_factory, storage, redis):
+            runner = _sketch_runner(settings, session_factory, storage, redis, generator, cost)
+            await runner.finalize(job_id, results)
+    finally:
+        await _close_generator(generator)

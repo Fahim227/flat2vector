@@ -1,8 +1,8 @@
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 
-from app.features.vector_jobs.domain import ALL_FORMATS, ExportFormat, VectorOptions
+from app.features.vector_jobs.domain import ALL_FORMATS, ExportFormat, SourceRef, VectorOptions
 from app.features.vector_jobs.service import CreateVectorJob
 
 
@@ -11,6 +11,13 @@ class UploadSourceIn(BaseModel):
 
     type: Literal["upload"]
     upload_id: str
+
+
+class SketchOptionSourceIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["sketch_option"]
+    sketch_option_id: str
 
 
 class VectorOptionsIn(BaseModel):
@@ -48,10 +55,13 @@ class VectorOptionsIn(BaseModel):
 class CreateVectorJobIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    source: UploadSourceIn
+    source: Annotated[UploadSourceIn | SketchOptionSourceIn, Field(discriminator="type")]
     options: VectorOptionsIn = Field(default_factory=VectorOptionsIn)
 
     def to_command(self, ip_hash: str) -> CreateVectorJob:
-        return CreateVectorJob(
-            upload_id=self.source.upload_id, client_ip_hash=ip_hash, options=self.options.to_domain()
+        source = (
+            SourceRef.upload(self.source.upload_id)
+            if isinstance(self.source, UploadSourceIn)
+            else SourceRef.sketch_option(self.source.sketch_option_id)
         )
+        return CreateVectorJob(source=source, client_ip_hash=ip_hash, options=self.options.to_domain())

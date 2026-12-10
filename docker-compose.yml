@@ -74,7 +74,7 @@ services:
   worker:
     <<: *app
     command:
-      ["celery", "-A", "app.workers.celery_app:celery_app", "worker", "-Q", "ai,maintenance", "-c", "2", "--loglevel", "INFO"]
+      ["celery", "-A", "app.workers.celery_app:celery_app", "worker", "-Q", "ai,maintenance", "-P", "threads", "-c", "8", "--loglevel", "INFO"]
     healthcheck: { disable: true }  # the image HEALTHCHECK probes the API's /healthz
     depends_on:
       redis: { condition: service_healthy }

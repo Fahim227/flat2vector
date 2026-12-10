@@ -183,3 +183,18 @@ def test_is_expired() -> None:
     job = _job()
     assert not job.is_expired(job.expires_at - timedelta(seconds=1))
     assert job.is_expired(job.expires_at)
+
+
+def test_new_keeps_the_sketch_option_id_and_defaults_to_none() -> None:
+    assert _job().sketch_option_id is None
+    job = Job.new(
+        id=JOB_ID,
+        type=JobType.VECTOR,
+        upload_id="upl_" + "1".zfill(22),
+        params={},
+        client_ip_hash="h",
+        now=NOW,
+        ttl=timedelta(hours=24),
+        sketch_option_id="opt_" + "1".zfill(22),
+    )
+    assert job.sketch_option_id == "opt_" + "1".zfill(22)

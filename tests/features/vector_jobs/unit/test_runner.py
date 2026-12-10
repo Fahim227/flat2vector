@@ -81,15 +81,16 @@ class Env:
         self.exporters = exporters if exporters is not None else _exporters()
         self.clock = FakeClock(NOW)
         self.bus = FakeProgressBus()
+        self.resolver = FakeSourceResolver(
+            {UPLOAD_ID: SourceImage(UPLOAD_ID, SOURCE_KEY)} if with_source else {}
+        )
         self.runner = VectorJobRunner(
             uow=fake_jobs_uow_factory(self.store),
             clock=self.clock,
             bus=self.bus,
             publish_interval_s=0,
             save_interval_s=0,
-            resolver=FakeSourceResolver(
-                {UPLOAD_ID: SourceImage(UPLOAD_ID, SOURCE_KEY)} if with_source else {}
-            ),
+            resolver=self.resolver,
             storage=self.storage,
             vectorizer=self.vectorizer,
             exporters=FakeExporterLookup(self.exporters),
@@ -371,3 +372,24 @@ async def test_redelivery_starts_with_preparing_and_retained_progress() -> None:
     first = env.events[0]
     assert (first.type, first.stage, first.progress) == (EventType.PROGRESS, "preparing", 60)
     assert env.events[-1].type is EventType.COMPLETED
+
+
+async def test_a_job_with_a_sketch_option_resolves_it_and_uses_the_png_extension() -> None:
+    option_id = "opt_" + "1".zfill(22)
+    job = _job()
+    job.sketch_option_id = option_id
+    env = Env(job)
+    key = "sketches/job_x/bold.png"
+    env.resolver.sources[option_id] = SourceImage(UPLOAD_ID, key, option_id)
+    env.storage.objects[key] = (b"PNGDATA", "image/png")
+    await env.runner.run(JOB_ID)
+    assert env.job.status is JobStatus.SUCCEEDED
+    assert env.vectorizer.calls == [(b"PNGDATA", "png", VectorOptions())]
+
+
+async def test_a_missing_sketch_option_is_source_not_found() -> None:
+    job = _job()
+    job.sketch_option_id = "opt_" + "9".zfill(22)
+    env = Env(job)
+    await env.runner.run(JOB_ID)
+    assert env.job.error == JobError("source_not_found", "The source image is no longer available.")

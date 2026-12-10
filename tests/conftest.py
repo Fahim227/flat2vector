@@ -41,6 +41,10 @@ ENV_VARS = (
     "CORS_ORIGINS",
     "ENV",
     "LOG_LEVEL",
+    "GEMINI_API_KEY",
+    "GEMINI_MODEL",
+    "AI_ENABLED",
+    "AI_COST_PER_IMAGE_USD",
 )
 
 

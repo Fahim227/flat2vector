@@ -30,6 +30,10 @@ class JobQueryService:
             raise NotFound("Job not found")
         return job
 
+    def sign_image(self, key: str) -> str:
+        """An inline (not download) URL, for an <img>."""
+        return self._signer.signed_url(key)
+
     async def file_url(self, job_id: str, fmt: str) -> str:
         job = await self.get(job_id)
         if job.status is not JobStatus.SUCCEEDED:

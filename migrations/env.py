@@ -7,6 +7,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 import app.features.jobs.adapters.sql_repository  # registers JobRow on Base.metadata
+import app.features.sketch_jobs.adapters.sql_repository
 import app.features.uploads.adapters.sql_repository  # noqa: F401  (registers UploadRow on Base.metadata)
 from app.shared.config import load_settings
 from app.shared.db.base import Base

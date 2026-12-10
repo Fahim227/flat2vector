@@ -2,9 +2,12 @@ from celery import Celery
 
 from app.features.jobs.domain import Job, JobType
 from app.shared.logging import request_id
-from app.workers.config import QUEUE_VECTOR, TASK_VECTOR_RUN
+from app.workers.config import QUEUE_AI, QUEUE_VECTOR, TASK_SKETCH_RUN, TASK_VECTOR_RUN
 
-_ROUTES: dict[JobType, tuple[str, str]] = {JobType.VECTOR: (TASK_VECTOR_RUN, QUEUE_VECTOR)}
+_ROUTES: dict[JobType, tuple[str, str]] = {
+    JobType.VECTOR: (TASK_VECTOR_RUN, QUEUE_VECTOR),
+    JobType.SKETCH: (TASK_SKETCH_RUN, QUEUE_AI),
+}
 
 
 class CeleryJobQueue:

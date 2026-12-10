@@ -5,6 +5,7 @@ from app.features.vector_jobs.domain import (
     ExportFormat,
     ExportInput,
     SourceImage,
+    SourceRef,
     VectorOptions,
     VectorOutput,
 )
@@ -19,8 +20,11 @@ class Vectorizer(Protocol):
 
 
 class SourceImageResolver(Protocol):
-    async def resolve(self, upload_id: str) -> SourceImage:
-        """Raises NotFound("Upload not found") for a malformed, unknown or expired upload."""
+    async def resolve(self, source: SourceRef) -> SourceImage:
+        """Raises NotFound("Upload not found") or NotFound("Sketch option not found").
+
+        For a malformed, unknown or expired source.
+        """
         ...
 
 

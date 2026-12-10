@@ -48,6 +48,17 @@ def _jobs_schema(insp: Inspector) -> tuple[bool, dict[str, bool], list[str], lis
     return True, nullable, indexes, fks
 
 
+def _sketch_options_schema(
+    insp: Inspector,
+) -> tuple[bool, dict[str, bool], list[tuple[str, str]], list[str]]:
+    if not insp.has_table("sketch_options"):
+        return False, {}, [], []
+    nullable = {c["name"]: bool(c["nullable"]) for c in insp.get_columns("sketch_options")}
+    fks = [(str(f["name"]), str(f["referred_table"])) for f in insp.get_foreign_keys("sketch_options")]
+    uniques = [str(u["name"]) for u in insp.get_unique_constraints("sketch_options")]
+    return True, nullable, fks, uniques
+
+
 async def test_upgrade_head_then_downgrade_base(database_url: str, env: Callable[..., None]) -> None:
     env(
         DATABASE_URL=database_url,
@@ -81,10 +92,22 @@ async def test_upgrade_head_then_downgrade_base(database_url: str, env: Callable
         "ix_jobs_expires_at",
         "ix_jobs_client_ip_hash_idempotency_key",
     } <= set(indexes)
-    assert fks == [("fk_jobs_upload_id_uploads", "uploads")]
+    assert set(fks) == {
+        ("fk_jobs_upload_id_uploads", "uploads"),
+        ("fk_jobs_sketch_option_id_sketch_options", "sketch_options"),
+    }
+
+    exists, nullable, fks, uniques = await _inspect(database_url, _sketch_options_schema)
+    assert exists
+    assert not any(nullable.values())  # every column is NOT NULL
+    assert set(nullable) == {"id", "job_id", "style", "storage_key", "width", "height", "created_at"}
+    assert fks == [("fk_sketch_options_job_id_jobs", "jobs")]
+    assert uniques == ["uq_sketch_options_job_id_style"]
 
     await asyncio.to_thread(command.downgrade, cfg, "base")
     exists, _, _ = await _inspect(database_url, _uploads_schema)
     assert not exists
     exists, _, _, _ = await _inspect(database_url, _jobs_schema)
+    assert not exists
+    exists, _, _, _ = await _inspect(database_url, _sketch_options_schema)
     assert not exists

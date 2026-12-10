@@ -25,9 +25,13 @@ class JobRow(Base):
     status: Mapped[str] = mapped_column(Text)
     stage: Mapped[str | None] = mapped_column(Text)
     progress: Mapped[int] = mapped_column(SmallInteger)
-    # The FK needs UploadRow in the same metadata; the container and migrations/env.py import both.
+    # The FKs need UploadRow and SketchOptionRow in the same metadata; the container and
+    # migrations/env.py import both.
     upload_id: Mapped[str] = mapped_column(Text, ForeignKey("uploads.id"))
-    sketch_option_id: Mapped[str | None] = mapped_column(Text)  # FK arrives in B5
+    # use_alter breaks the jobs <-> sketch_options FK cycle for table sorting.
+    sketch_option_id: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("sketch_options.id", ondelete="SET NULL", use_alter=True)
+    )
     params: Mapped[dict[str, Any]] = mapped_column(JSONB)
     result: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     error_code: Mapped[str | None] = mapped_column(Text)

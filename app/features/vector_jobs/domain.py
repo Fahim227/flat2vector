@@ -32,10 +32,43 @@ class ExportFormat(StrEnum):
 ALL_FORMATS: tuple[ExportFormat, ...] = tuple(ExportFormat)
 
 
+class SourceKind(StrEnum):
+    UPLOAD = "upload"
+    SKETCH_OPTION = "sketch_option"
+
+
+@dataclass(frozen=True)
+class SourceRef:
+    """What a vector job converts: an upload or an AI sketch option."""
+
+    kind: SourceKind
+    id: str
+
+    @classmethod
+    def upload(cls, upload_id: str) -> Self:
+        return cls(SourceKind.UPLOAD, upload_id)
+
+    @classmethod
+    def sketch_option(cls, option_id: str) -> Self:
+        return cls(SourceKind.SKETCH_OPTION, option_id)
+
+    @classmethod
+    def for_job(cls, upload_id: str, sketch_option_id: str | None) -> Self:
+        if sketch_option_id is not None:
+            return cls.sketch_option(sketch_option_id)
+        return cls.upload(upload_id)
+
+    def to_params(self) -> dict[str, str]:
+        if self.kind is SourceKind.UPLOAD:
+            return {"type": "upload", "upload_id": self.id}
+        return {"type": "sketch_option", "sketch_option_id": self.id}
+
+
 @dataclass(frozen=True)
 class SourceImage:
     upload_id: str
     storage_key: str
+    sketch_option_id: str | None = None
 
 
 @dataclass(frozen=True)

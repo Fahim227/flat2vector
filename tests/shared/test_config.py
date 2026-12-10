@@ -161,3 +161,49 @@ def test_secret_not_in_repr(env: Callable[..., None]) -> None:
 def test_get_settings_is_cached(env: Callable[..., None]) -> None:
     env(DATABASE_URL=DB, REDIS_URL=REDIS, **BASE)
     assert get_settings() is get_settings()
+
+
+def test_ai_defaults(env: Callable[..., None]) -> None:
+    env(DATABASE_URL=DB, REDIS_URL=REDIS, **BASE)
+    s = load_settings()
+    assert s.ai_enabled is False
+    assert s.gemini_api_key is None
+    assert s.gemini_model == "gemini-2.5-flash-image"
+    assert s.ai_cost_per_image_usd == 0.039
+
+
+@pytest.mark.parametrize("value", ["", "   "])
+def test_empty_gemini_key_means_no_key(env: Callable[..., None], value: str) -> None:
+    env(DATABASE_URL=DB, REDIS_URL=REDIS, GEMINI_API_KEY=value, **BASE)
+    assert load_settings().gemini_api_key is None
+
+
+def test_gemini_key_is_secret_and_ai_enabled_parses(env: Callable[..., None]) -> None:
+    env(DATABASE_URL=DB, REDIS_URL=REDIS, GEMINI_API_KEY="g-secret-key", AI_ENABLED="true", **BASE)
+    s = load_settings()
+    assert s.ai_enabled is True
+    assert s.gemini_api_key is not None
+    assert s.gemini_api_key.get_secret_value() == "g-secret-key"
+    assert "g-secret-key" not in repr(s)
+
+
+def test_production_with_ai_needs_a_key(env: Callable[..., None]) -> None:
+    env(DATABASE_URL=DB, REDIS_URL=REDIS, ENV="production", AI_ENABLED="true", **BASE)
+    with pytest.raises(ConfigError, match="GEMINI_API_KEY"):
+        load_settings()
+
+
+def test_production_with_ai_and_a_key_is_fine(env: Callable[..., None]) -> None:
+    env(DATABASE_URL=DB, REDIS_URL=REDIS, ENV="production", AI_ENABLED="true", GEMINI_API_KEY="k", **BASE)
+    assert load_settings().ai_enabled is True
+
+
+def test_production_without_ai_needs_no_key(env: Callable[..., None]) -> None:
+    env(DATABASE_URL=DB, REDIS_URL=REDIS, ENV="production", **BASE)
+    assert load_settings().gemini_api_key is None
+
+
+def test_negative_cost_is_rejected(env: Callable[..., None]) -> None:
+    env(DATABASE_URL=DB, REDIS_URL=REDIS, AI_COST_PER_IMAGE_USD="-1", **BASE)
+    with pytest.raises(ConfigError, match="AI_COST_PER_IMAGE_USD"):
+        load_settings()

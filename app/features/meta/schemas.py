@@ -49,7 +49,18 @@ class VectorOptionsConfigOut(BaseModel):
     formats: list[str]
 
 
+class SketchJobsConfigOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool
+    styles: list[str]
+    default_styles: list[str]
+    garment_types: list[str]
+    default_garment_type: str
+
+
 class ConfigOut(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     vector_options: VectorOptionsConfigOut
+    sketch_jobs: SketchJobsConfigOut

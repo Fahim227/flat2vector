@@ -10,11 +10,15 @@ from typing import Any, Self
 
 from app.features.jobs.domain import Job, ProgressEvent
 from app.features.jobs.ports import ProgressCallback, ProgressSubscription
+from app.features.sketch_jobs.adapters.fake import render_fake_sketch
+from app.features.sketch_jobs.domain import ALL_STYLES, PhotoSource, SketchOption, SketchStyle
 from app.features.uploads.domain import ImageKind, Upload
 from app.features.vector_jobs.domain import (
     ExportFormat,
     ExportInput,
     SourceImage,
+    SourceKind,
+    SourceRef,
     UnsupportedFormat,
     VectorOptions,
     VectorOutput,
@@ -171,6 +175,7 @@ class JobStore:
 
     def __init__(self) -> None:
         self.jobs: dict[str, Job] = {}
+        self.options: dict[str, SketchOption] = {}
         self.committed = 0
         self.fail_commit: Exception | None = None
 
@@ -227,6 +232,87 @@ def fake_jobs_uow_factory(store: JobStore) -> Callable[[], FakeJobsUoW]:
     return lambda: FakeJobsUoW(store)
 
 
+class InMemorySketchOptionRepository:
+    def __init__(self, store: JobStore) -> None:
+        self._store = store
+        self.pending: dict[str, SketchOption] = {}
+
+    async def add(self, option: SketchOption) -> None:
+        self.pending[option.id] = option
+
+    async def get(self, option_id: str) -> SketchOption | None:
+        return self._store.options.get(option_id)
+
+    async def get_for_style(self, job_id: str, style: SketchStyle) -> SketchOption | None:
+        for option in self._store.options.values():
+            if option.job_id == job_id and option.style is style:
+                return option
+        return None
+
+    async def list_for_job(self, job_id: str) -> list[SketchOption]:
+        found = [o for o in self._store.options.values() if o.job_id == job_id]
+        return sorted(found, key=lambda o: ALL_STYLES.index(o.style))
+
+
+class FakeSketchUoW(FakeJobsUoW):
+    def __init__(self, store: JobStore) -> None:
+        super().__init__(store)
+        self.options = InMemorySketchOptionRepository(store)
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.options.pending.clear()
+        await super().__aexit__(exc_type, exc, tb)
+
+    async def commit(self) -> None:
+        if self._store.fail_commit is not None:
+            raise self._store.fail_commit
+        self._store.options.update(self.options.pending)
+        self.options.pending.clear()
+        await super().commit()
+
+
+def fake_sketch_uow_factory(store: JobStore) -> Callable[[], FakeSketchUoW]:
+    return lambda: FakeSketchUoW(store)
+
+
+class FakePhotoResolver:
+    def __init__(self, photos: dict[str, PhotoSource] | None = None) -> None:
+        self.photos = photos if photos is not None else {}
+        self.calls: list[str] = []
+
+    async def resolve(self, upload_id: str) -> PhotoSource:
+        self.calls.append(upload_id)
+        try:
+            return self.photos[upload_id]
+        except KeyError:
+            raise NotFound("Upload not found") from None
+
+
+class ScriptedSketchGenerator:
+    """Pops the next scripted item per style (an Exception is raised); empty = a fake drawing."""
+
+    def __init__(self, script: dict[SketchStyle, list[bytes | Exception]] | None = None) -> None:
+        self.script = script if script is not None else {}
+        self.calls: list[tuple[str, SketchStyle, str]] = []
+        self.images: list[bytes] = []
+
+    async def generate(self, image: bytes, mime_type: str, style: SketchStyle, prompt: str) -> bytes:
+        self.calls.append((mime_type, style, prompt))
+        self.images.append(image)
+        queue = self.script.get(style)
+        if queue:
+            item = queue.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+        return render_fake_sketch(style)
+
+
 class FakeJobQueue:
     def __init__(self, store: JobStore) -> None:
         self._store = store
@@ -240,10 +326,12 @@ class FakeSourceResolver:
     def __init__(self, sources: dict[str, SourceImage] | None = None) -> None:
         self.sources = sources if sources is not None else {}
 
-    async def resolve(self, upload_id: str) -> SourceImage:
+    async def resolve(self, source: SourceRef) -> SourceImage:
         try:
-            return self.sources[upload_id]
+            return self.sources[source.id]
         except KeyError:
+            if source.kind is SourceKind.SKETCH_OPTION:
+                raise NotFound("Sketch option not found") from None
             raise NotFound("Upload not found") from None
 
 

@@ -1,0 +1,24 @@
+Redraw the garment in the attached photo as a technical flat sketch, the kind used in a fashion tech pack.
+
+Reference accuracy
+- Keep the garment's real proportions, silhouette, length and fit exactly as in the photo.
+- Keep every construction detail you can see: seams, darts, panels, pockets, collar, cuffs, hems, plackets, zippers, buttons, drawcords and top-stitching, in the same positions and the same numbers.
+- Do not add details that are not in the photo, and do not leave out any you can see.
+
+Unseen view
+- Draw the front view only, laid flat and symmetrical, as if the garment were placed on a table.
+- If part of the front is hidden in the photo (folds, arms, hair, bags or other accessories), complete it in the simplest way that is consistent with the visible side.
+- Do not draw a person, a mannequin, a hanger or any background object.
+
+Drawing style
+- Black lines on a pure white background. No colour, no shading, no gradients, no texture, no fabric pattern, no shadows.
+- A closed, continuous outer outline. Seams as solid lines; top-stitching as evenly dashed lines running parallel to the seam it follows.
+- Zippers, buttons and other hardware as simple line shapes.
+
+Layout
+- One garment, centred, filling about 80% of the image, with even white margins.
+- No text, labels, measurements, arrows, logos or watermarks.
+
+Garment type: jacket.
+
+Style: technical. Thin, uniform lines of one weight everywhere; show every seam, stitch line and construction detail precisely.

@@ -11,6 +11,7 @@ from app.features.vector_jobs.domain import (
     VECTOR_STAGE_MESSAGES,
     ExportFormat,
     ExportInput,
+    SourceRef,
     SourceUnavailable,
     VectorOptions,
     build_result,
@@ -49,7 +50,7 @@ class VectorJobRunner(JobRunner):
 
     async def execute(self, job: Job, progress: ProgressCallback) -> dict[str, Any]:
         try:
-            source = await self._resolver.resolve(job.upload_id)
+            source = await self._resolver.resolve(SourceRef.for_job(job.upload_id, job.sketch_option_id))
             image = await self._storage.get(source.storage_key)
         except (NotFound, ObjectNotFound):
             raise SourceUnavailable("The source image is no longer available.") from None

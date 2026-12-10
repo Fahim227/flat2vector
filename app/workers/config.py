@@ -8,6 +8,9 @@ QUEUE_VECTOR = "vector"
 QUEUE_MAINTENANCE = "maintenance"
 
 TASK_VECTOR_RUN = "vector.run"
+TASK_SKETCH_RUN = "sketch.run"
+TASK_SKETCH_STYLE = "sketch.style"
+TASK_SKETCH_FINALIZE = "sketch.finalize"
 
 
 def create_celery(settings: Settings) -> Celery:
@@ -16,12 +19,16 @@ def create_celery(settings: Settings) -> Celery:
         broker_url=settings.redis_url,
         result_backend=settings.redis_url,
         task_queues=(Queue(QUEUE_AI), Queue(QUEUE_VECTOR), Queue(QUEUE_MAINTENANCE)),
-        include=["app.features.meta.tasks", "app.features.vector_jobs.tasks"],
+        include=[
+            "app.features.meta.tasks",
+            "app.features.vector_jobs.tasks",
+            "app.features.sketch_jobs.tasks",
+        ],
         task_serializer="json",
         result_serializer="json",
         accept_content=["json"],
         timezone="UTC",
-        result_expires=300,
+        result_expires=3600,
         task_ignore_result=True,
         task_acks_late=True,
         worker_prefetch_multiplier=1,

@@ -17,12 +17,26 @@ ClientFor = Callable[..., httpx.AsyncClient]
 NOW = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
 JOB_ID = "job_" + "1".zfill(22)
 KEY = f"results/{JOB_ID}/vector.svg"
+SKETCH_KEY = f"sketches/{JOB_ID}/technical.png"
+SKETCH_RESULT = {
+    "options": [
+        {
+            "id": "opt_" + "1".zfill(22),
+            "style": "technical",
+            "storage_key": SKETCH_KEY,
+            "width": 1024,
+            "height": 1024,
+        }
+    ],
+    "failed_styles": ["bold"],
+    "usage": {"calls": 3, "images": 1, "estimated_cost_usd": 0.039},
+}
 
 
-def _job(status: JobStatus, legacy: bool = False) -> Job:
+def _job(status: JobStatus, legacy: bool = False, sketch: bool = False) -> Job:
     job = Job.new(
         id=JOB_ID,
-        type=JobType.VECTOR,
+        type=JobType.SKETCH if sketch else JobType.VECTOR,
         upload_id="upl_" + "1".zfill(22),
         params={},
         client_ip_hash="h",
@@ -30,7 +44,10 @@ def _job(status: JobStatus, legacy: bool = False) -> Job:
         ttl=timedelta(hours=24),
     )
     job.status = status
-    if status is JobStatus.SUCCEEDED:
+    if status is JobStatus.SUCCEEDED and sketch:
+        job.result = SKETCH_RESULT
+        job.stage, job.progress, job.finished_at = "done", 100, NOW + timedelta(seconds=30)
+    elif status is JobStatus.SUCCEEDED:
         job.result = {
             "files": {"svg": KEY, "pdf": f"results/{JOB_ID}/vector.pdf"},
             "garments": 2,
@@ -47,10 +64,12 @@ def _job(status: JobStatus, legacy: bool = False) -> Job:
 
 
 class Env:
-    def __init__(self, test_settings: Settings, status: JobStatus | None, legacy: bool = False) -> None:
+    def __init__(
+        self, test_settings: Settings, status: JobStatus | None, legacy: bool = False, sketch: bool = False
+    ) -> None:
         self.store = JobStore()
         if status is not None:
-            self.store.jobs[JOB_ID] = _job(status, legacy)
+            self.store.jobs[JOB_ID] = _job(status, legacy, sketch)
         self.clock = FakeClock(NOW)
         self.service = JobQueryService(fake_jobs_uow_factory(self.store), InMemoryStorage(), self.clock)
         self.app: FastAPI = create_app(test_settings)
@@ -59,7 +78,7 @@ class Env:
 
 @pytest.fixture
 def make_env(test_settings: Settings) -> Callable[..., Env]:
-    return lambda status, legacy=False: Env(test_settings, status, legacy)
+    return lambda status, legacy=False, sketch=False: Env(test_settings, status, legacy, sketch)
 
 
 async def test_get_queued(make_env: Callable[..., Env], client_for: ClientFor) -> None:
@@ -181,4 +200,63 @@ async def test_file_409_unless_succeeded(
 async def test_file_404_for_unknown_format(make_env: Callable[..., Env], client_for: ClientFor) -> None:
     async with client_for(make_env(JobStatus.SUCCEEDED).app) as c:
         r = await c.get(f"/v1/jobs/{JOB_ID}/files/eps")
+    assert r.status_code == 404
+
+
+async def test_get_succeeded_sketch_job_lists_options_with_signed_urls(
+    make_env: Callable[..., Env], client_for: ClientFor
+) -> None:
+    async with client_for(make_env(JobStatus.SUCCEEDED, sketch=True).app) as c:
+        r = await c.get(f"/v1/jobs/{JOB_ID}")
+    body = r.json()
+    assert body["type"] == "sketch"
+    assert body["result"] == {
+        "options": [
+            {
+                "id": "opt_" + "1".zfill(22),
+                "style": "technical",
+                "image_url": f"https://signed.test/{SKETCH_KEY}?ttl=900",
+                "width": 1024,
+                "height": 1024,
+            }
+        ],
+        "failed_styles": ["bold"],
+    }
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        {"failed_styles": []},
+        {"options": "x", "failed_styles": []},
+        {"options": [], "failed_styles": "x"},
+        {"options": [], "failed_styles": [1]},
+        {"options": ["x"], "failed_styles": []},
+        {
+            "options": [{"id": "o", "style": "bold", "storage_key": "k", "width": True, "height": 1}],
+            "failed_styles": [],
+        },
+        {"options": [{"id": "o", "style": "bold", "width": 1, "height": 1}], "failed_styles": []},
+    ],
+)
+async def test_malformed_sketch_result_renders_null(
+    make_env: Callable[..., Env], client_for: ClientFor, result: dict[str, object]
+) -> None:
+    env = make_env(JobStatus.SUCCEEDED, sketch=True)
+    env.store.jobs[JOB_ID].result = result
+    async with client_for(env.app) as c:
+        r = await c.get(f"/v1/jobs/{JOB_ID}")
+    assert r.status_code == 200
+    assert r.json()["result"] is None
+
+
+async def test_queued_sketch_job_has_no_result(make_env: Callable[..., Env], client_for: ClientFor) -> None:
+    async with client_for(make_env(JobStatus.QUEUED, sketch=True).app) as c:
+        r = await c.get(f"/v1/jobs/{JOB_ID}")
+    assert (r.json()["type"], r.json()["result"]) == ("sketch", None)
+
+
+async def test_a_sketch_job_has_no_files(make_env: Callable[..., Env], client_for: ClientFor) -> None:
+    async with client_for(make_env(JobStatus.SUCCEEDED, sketch=True).app) as c:
+        r = await c.get(f"/v1/jobs/{JOB_ID}/files/svg")
     assert r.status_code == 404

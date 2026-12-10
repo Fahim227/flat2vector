@@ -4,14 +4,14 @@ from datetime import timedelta
 
 from app.features.jobs.domain import Job, JobType
 from app.features.jobs.ports import JobQueue, JobsUnitOfWork
-from app.features.vector_jobs.domain import VectorOptions
+from app.features.vector_jobs.domain import SourceRef, VectorOptions
 from app.features.vector_jobs.ports import SourceImageResolver
 from app.shared.ports import Clock, IdFactory
 
 
 @dataclass(frozen=True)
 class CreateVectorJob:
-    upload_id: str
+    source: SourceRef
     client_ip_hash: str
     options: VectorOptions = field(default_factory=VectorOptions)
 
@@ -34,18 +34,16 @@ class VectorJobService:
         self._ttl = ttl
 
     async def create(self, cmd: CreateVectorJob) -> Job:
-        source = await self._resolver.resolve(cmd.upload_id)
+        source = await self._resolver.resolve(cmd.source)
         job = Job.new(
             id=self._ids.new("job"),
             type=JobType.VECTOR,
             upload_id=source.upload_id,
-            params={
-                "source": {"type": "upload", "upload_id": source.upload_id},
-                "options": cmd.options.to_params(),
-            },
+            params={"source": cmd.source.to_params(), "options": cmd.options.to_params()},
             client_ip_hash=cmd.client_ip_hash,
             now=self._clock.now(),
             ttl=self._ttl,
+            sketch_option_id=source.sketch_option_id,
         )
         async with self._uow() as uow:
             await uow.jobs.add(job)

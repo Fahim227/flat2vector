@@ -57,6 +57,7 @@ class Job:
         client_ip_hash: str,
         now: datetime,
         ttl: timedelta,
+        sketch_option_id: str | None = None,
     ) -> Self:
         if now.tzinfo is None or now.utcoffset() is None:
             raise ValueError("now must be timezone-aware")
@@ -77,6 +78,7 @@ class Job:
             started_at=None,
             finished_at=None,
             expires_at=created_at + ttl,
+            sketch_option_id=sketch_option_id,
         )
 
     def transition_to(self, new: JobStatus, *, now: datetime) -> None:

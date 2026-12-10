@@ -20,7 +20,7 @@ async def get_job(
     job_id: str,
     svc: Annotated[JobQueryService, Depends(get_job_query_service)],
 ) -> JobOut:
-    return JobOut.from_domain(await svc.get(job_id))
+    return JobOut.from_domain(await svc.get(job_id), sign=svc.sign_image)
 
 
 @router.get(

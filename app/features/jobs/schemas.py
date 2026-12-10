@@ -1,10 +1,24 @@
+from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Literal, Self
+from typing import Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, field_serializer
 
-from app.features.jobs.domain import Job, ProgressEvent
+from app.features.jobs.domain import Job, JobType, ProgressEvent
 from app.features.jobs.state_machine import JobStatus
+
+
+class SketchOptionOut(BaseModel):
+    id: str
+    style: str
+    image_url: str
+    width: int
+    height: int
+
+
+class SketchResultOut(BaseModel):
+    options: list[SketchOptionOut]
+    failed_styles: list[str]
 
 
 class JobErrorOut(BaseModel):
@@ -71,6 +85,39 @@ def _accuracy(raw: object) -> AccuracyOut | None:
     return AccuracyOut(line_f1=float(value))
 
 
+def _sketch_result(raw: dict[str, Any], sign: Callable[[str], str] | None) -> SketchResultOut | None:
+    """Stored sketch results (and anything odd) render as null; ``usage`` and storage keys never leave."""
+    if sign is None:
+        return None
+    options = raw.get("options")
+    failed = raw.get("failed_styles")
+    if not isinstance(options, list) or not isinstance(failed, list):
+        return None
+    if not all(isinstance(f, str) for f in failed):
+        return None
+    out: list[SketchOptionOut] = []
+    for item in options:
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get("id"), str)
+            or not isinstance(item.get("style"), str)
+            or not isinstance(item.get("storage_key"), str)
+            or not _is_int(item.get("width"))
+            or not _is_int(item.get("height"))
+        ):
+            return None
+        out.append(
+            SketchOptionOut(
+                id=item["id"],
+                style=item["style"],
+                image_url=sign(item["storage_key"]),
+                width=item["width"],
+                height=item["height"],
+            )
+        )
+    return SketchResultOut(options=out, failed_styles=list(failed))
+
+
 def _iso(value: datetime) -> str:
     return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -86,7 +133,7 @@ class JobOut(BaseModel):
     progress: int
     created_at: datetime
     finished_at: datetime | None
-    result: JobResultOut | None
+    result: JobResultOut | SketchResultOut | None
     error: JobErrorOut | None
 
     @field_serializer("created_at")
@@ -98,9 +145,11 @@ class JobOut(BaseModel):
         return _iso(value) if value is not None else None
 
     @classmethod
-    def from_domain(cls, job: Job) -> Self:
-        result: JobResultOut | None = None
-        if job.status is JobStatus.SUCCEEDED and job.result is not None:
+    def from_domain(cls, job: Job, *, sign: Callable[[str], str] | None = None) -> Self:
+        result: JobResultOut | SketchResultOut | None = None
+        if job.status is JobStatus.SUCCEEDED and job.result is not None and job.type is JobType.SKETCH:
+            result = _sketch_result(job.result, sign)
+        elif job.status is JobStatus.SUCCEEDED and job.result is not None:
             files = job.result.get("files", {})
             result = JobResultOut(
                 files={fmt: f"/v1/jobs/{job.id}/files/{fmt}" for fmt in _ordered_files(files)},

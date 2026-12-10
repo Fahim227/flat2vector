@@ -14,6 +14,7 @@ from tests.fakes import FakeClock, FakeIds, FakeJobQueue, FakeSourceResolver, Jo
 
 ClientFor = Callable[..., httpx.AsyncClient]
 UPLOAD_ID = "upl_" + "1".zfill(22)
+OPTION_ID = "opt_" + "1".zfill(22)
 OUT_KEYS = {
     "id",
     "events_url",
@@ -34,7 +35,12 @@ class Env:
         self.queue = FakeJobQueue(self.store)
         self.service = VectorJobService(
             uow=fake_jobs_uow_factory(self.store),
-            resolver=FakeSourceResolver({UPLOAD_ID: SourceImage(UPLOAD_ID, "uploads/x/original.jpg")}),
+            resolver=FakeSourceResolver(
+                {
+                    UPLOAD_ID: SourceImage(UPLOAD_ID, "uploads/x/original.jpg"),
+                    OPTION_ID: SourceImage(UPLOAD_ID, "sketches/job_x/bold.png", OPTION_ID),
+                }
+            ),
             queue=self.queue,
             ids=FakeIds(),
             clock=FakeClock(datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)),
@@ -85,13 +91,36 @@ async def test_unknown_or_malformed_upload_is_404(env: Env, client_for: ClientFo
     "payload",
     [
         {},
-        {"source": {"type": "sketch_option", "sketch_option_id": "x"}},
+        {"source": {"type": "upload", "upload_id": UPLOAD_ID, "sketch_option_id": OPTION_ID}},
+        {"source": {"type": "sketch_option", "sketch_option_id": OPTION_ID, "upload_id": UPLOAD_ID}},
+        {"source": {"type": "sketch_option"}},
+        {"source": {"type": "upload"}},
+        {"source": {"type": "nope"}},
     ],
 )
 async def test_invalid_bodies_are_422(env: Env, client_for: ClientFor, payload: dict[str, object]) -> None:
     async with client_for(env.app) as c:
         r = await c.post("/v1/vector-jobs", json=payload)
     assert r.status_code == 422
+
+
+async def test_sketch_option_source_is_accepted(env: Env, client_for: ClientFor) -> None:
+    body = {"source": {"type": "sketch_option", "sketch_option_id": OPTION_ID}}
+    async with client_for(env.app) as c:
+        r = await c.post("/v1/vector-jobs", json=body)
+    assert r.status_code == 202
+    job = env.store.jobs[r.json()["id"]]
+    assert job.sketch_option_id == OPTION_ID
+    assert job.params["source"] == {"type": "sketch_option", "sketch_option_id": OPTION_ID}
+
+
+async def test_unknown_sketch_option_is_404(env: Env, client_for: ClientFor) -> None:
+    body = {"source": {"type": "sketch_option", "sketch_option_id": "opt_" + "9".zfill(22)}}
+    async with client_for(env.app) as c:
+        r = await c.post("/v1/vector-jobs", json=body)
+    assert r.status_code == 404
+    assert r.json()["code"] == "not_found"
+    assert env.queue.enqueued == []
 
 
 async def test_options_are_validated_and_stored(env: Env, client_for: ClientFor) -> None:

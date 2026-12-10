@@ -4,7 +4,7 @@ What the API does **today**, as built. `docs/design.md` describes the target des
 
 - **Base URL (local):** `http://localhost:8000`
 - **Interactive docs:** `http://localhost:8000/docs` (Swagger), schema at `/openapi.json`
-- **Last updated:** slice B4 (tag `b4`)
+- **Last updated:** slice B5 (tag `b5`)
 
 | Method | Path | Purpose | Since |
 | --- | --- | --- | --- |
@@ -13,7 +13,9 @@ What the API does **today**, as built. `docs/design.md` describes the target des
 | POST | `/v1/uploads` | Upload a JPG/PNG image | B1 |
 | GET | `/v1/uploads/{upload_id}` | Fetch an upload's details | B1 |
 | GET | `/v1/config` | Option defaults and allowed values for the UI | B4 |
-| POST | `/v1/vector-jobs` | Start converting an upload to SVG, PDF, EPS, PNG and ZIP | B2 |
+| POST | `/v1/sketch-jobs` | Start AI flat sketches from a garment photo | B5 |
+| GET | `/v1/sketch-options/{option_id}` | One AI sketch with its image link | B5 |
+| POST | `/v1/vector-jobs` | Start converting an upload or an AI sketch option to SVG, PDF, EPS, PNG and ZIP | B2 |
 | GET | `/v1/jobs/{job_id}` | Poll a job's status and result | B2 |
 | GET | `/v1/jobs/{job_id}/files/{format}` | Download a finished job's file | B2 |
 | GET | `/v1/jobs/{job_id}/events` | Live job progress (Server-Sent Events) | B3 |
@@ -47,6 +49,7 @@ What the API does **today**, as built. `docs/design.md` describes the target des
 | 422 | `validation_error` | Missing or invalid request field; the body adds `errors: [{loc, msg, type}]` |
 | 500 | `internal_error` | Unexpected server error (details only in the logs) |
 | 503 | `service_unavailable` | `/readyz` when a dependency is down |
+| 503 | `ai_disabled` | AI sketches are turned off on this server (`AI_ENABLED`) |
 
 **CORS.** Origins from the `CORS_ORIGINS` setting; methods `GET`, `POST`; exposed headers `X-Request-Id`, `Location`, `Retry-After`.
 
@@ -165,9 +168,9 @@ curl -s localhost:8000/v1/uploads/upl_as0OYb1H5mi5Lo3QcmLoDn
 
 ## Jobs
 
-Conversions run in the background as **jobs**. Creating one returns `202` straight away. Follow it live with `GET /v1/jobs/{job_id}/events` (SSE), or poll `GET /v1/jobs/{job_id}` until `status` is terminal, then download the file.
+Work runs in the background as **jobs**. There are two types: `sketch` (AI flat sketches from a photo, `POST /v1/sketch-jobs`) and `vector` (conversion to SVG and the other formats, `POST /v1/vector-jobs`). Creating one returns `202` straight away. Follow it live with `GET /v1/jobs/{job_id}/events` (SSE), or poll `GET /v1/jobs/{job_id}` until `status` is terminal, then download the file (vector jobs) or fetch the sketches (sketch jobs).
 
-The vector conversion runs the project's `sketch2vector_v3.py`. Which settings it uses and which files it produces is chosen with the optional `options` of `POST /v1/vector-jobs`.
+A vector conversion runs the project's `sketch2vector_v3.py`; a sketch job asks Google Gemini for the drawings. Which settings it uses and which files it produces is chosen with the optional `options` of `POST /v1/vector-jobs`.
 
 **Status**
 
@@ -189,27 +192,121 @@ The vector conversion runs the project's `sketch2vector_v3.py`. Which settings i
 
 | `error.code` | When |
 | --- | --- |
-| `source_not_found` | The upload expired or its file is gone by the time the worker starts |
+| `source_not_found` | The upload (or, for a vector job, the sketch option) expired or its file is gone by the time the worker starts. For a sketch job: the photo is gone |
 | `vectorize_failed` | The vectoriser exited with an error |
 | `vectorize_timeout` | The vectoriser ran longer than 140 s |
 | `export_failed` | Creating the PDF, EPS, PNG or ZIP file failed |
 | `unsupported_format` | The server has no exporter for a requested format (a server misconfiguration, not a client error) |
+| `ai_refused` | Sketch job: every style failed because the AI would not or could not draw it (safety filter, text instead of an image, unreadable image) |
+| `ai_unavailable` | Sketch job: every style failed because the AI service was unavailable (429 / 5xx / network), even after retries |
+| `ai_timeout` | Sketch job: every style failed because the AI service took longer than 60 s, even after retries |
+| `ai_request_rejected` | Sketch job: the AI service rejected the request (bad key, bad request); not retried |
+| `sketch_failed` | Sketch job: every style failed, for different reasons |
 | `worker_lost` | The worker died twice while running this job |
 | `internal_error` | Any other unexpected error (details only in the logs) |
 
 **Expiry.** A job and its files expire `FILE_TTL_HOURS` (default 24 h) after it was created; after that every job endpoint returns `404`.
 
-## POST /v1/vector-jobs
+## POST /v1/sketch-jobs
 
-Starts converting an upload to a layered SVG and the other formats you ask for. It works for uploads declared `flat_sketch` and also for uploads declared `photo`.
+Starts drawing flat sketches of the garment in a photo with Google Gemini: one AI image per requested style. It works for any upload, whatever its `declared_kind`.
+
+**Off by default.** The server only accepts it when `AI_ENABLED=true`; otherwise it answers `503 ai_disabled`. There is **no rate limit and no AI budget yet** (they arrive in B6), so each request costs real money once a Gemini key is configured. `GET /v1/config` tells a UI whether it is on.
 
 **Request** — `application/json`
 
 | Field | Type | Required | Notes |
 | --- | --- | --- | --- |
-| `source.type` | string | yes | `"upload"` (the only source for now) |
-| `source.upload_id` | string | yes | An id from `POST /v1/uploads` |
+| `upload_id` | string | yes | An id from `POST /v1/uploads` |
+| `garment_type` | string | no | `auto` (default), `polo`, `t_shirt`, `shirt`, `trousers`, `jacket`. `auto` lets the AI decide. `null` is rejected |
+| `styles` | list of strings | no | 1 to 3 of `technical`, `clean`, `bold`, no duplicates. Default: all three. `null` is rejected |
+
+Unknown fields, an empty or longer `styles` list, a duplicate or unknown style and an unknown `garment_type` are `422 validation_error`.
+
+**What happens.** The worker downscales the photo to at most 2048 px (JPEG) and asks Gemini for one drawing per style, all at once. A style that fails with a temporary error (429, 5xx, timeout, network) is retried up to three more times, after 2, 8 and 30 seconds; a refusal or a rejected request is not retried. The job **succeeds if at least one style produced an image**; styles that did not are listed in `result.failed_styles`. It fails only when every style fails. Each image is stored as a 1024 x 1024 PNG: black lines trimmed and centred on white. The sketches expire with the job.
+
+```bash
+curl -si -X POST localhost:8000/v1/sketch-jobs -H 'Content-Type: application/json' \
+     -d '{"upload_id":"upl_nYesMnlvrENrI9SmI6wvLC","garment_type":"jacket"}'
+```
+
+**202**, with `Location: /v1/jobs/job_8Ka81kmhGh8eHd3NwrRap6`
+
+```json
+{
+  "id": "job_8Ka81kmhGh8eHd3NwrRap6",
+  "events_url": "/v1/jobs/job_8Ka81kmhGh8eHd3NwrRap6/events",
+  "type": "sketch",
+  "status": "queued",
+  "stage": null,
+  "progress": 0,
+  "created_at": "2026-12-10T19:45:59Z",
+  "finished_at": null,
+  "result": null,
+  "error": null
+}
+```
+
+**Errors:** 404 `not_found` (unknown, malformed or expired upload), 422 `validation_error`, 503 `ai_disabled`:
+
+```json
+{
+  "type": "https://flat2vector.app/errors/ai_disabled",
+  "title": "AI sketches unavailable",
+  "status": 503,
+  "code": "ai_disabled",
+  "detail": "AI sketch generation is turned off on this server.",
+  "request_id": "req_odflLO1W5expciRXsxYKwi"
+}
+```
+
+> The examples for sketch jobs in this document come from the **built-in fake generator** (a drawn T-shirt outline, the same for every photo): no Gemini key was configured when they were captured. With a key set, the worker calls Gemini instead; the request and response shapes are the same.
+
+## GET /v1/sketch-options/{option_id}
+
+One AI sketch. Option ids come from `result.options[].id` of a succeeded sketch job; the same id can start a vector job.
+
+```bash
+curl -s localhost:8000/v1/sketch-options/opt_iapj2Lm2YF7lnHSQmg9d7g
+```
+
+**200**
+
+```json
+{
+  "id": "opt_iapj2Lm2YF7lnHSQmg9d7g",
+  "job_id": "job_CqIK2tNhQUa2eBlYPcrltF",
+  "style": "technical",
+  "image_url": "http://minio:9000/flat2vector/sketches/job_CqIK2tNhQUa2eBlYPcrltF/technical.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=minioadmin%2F20261210%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261210T194608Z&X-Amz-Expires=900&X-Amz-SignedHeaders=host&X-Amz-Signature=09495af7013f516bcb50a5c66099d61f975256cb839b1afe6b0a42510b4b75c3",
+  "width": 1024,
+  "height": 1024,
+  "created_at": "2026-12-10T19:46:05Z"
+}
+```
+
+`image_url` is a signed link valid for 15 minutes (it is shown inline, not as a download). **404** `not_found` — unknown or malformed id, or the sketch job has expired.
+
+---
+
+## POST /v1/vector-jobs
+
+Starts converting an upload, or an AI sketch option, to a layered SVG and the other formats you ask for. It works for uploads declared `flat_sketch` and also for uploads declared `photo`.
+
+**Request** — `application/json`
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `source` | object | yes | One of the two sources below, chosen by `source.type` |
 | `options` | object | no | Omit it for all defaults. `null` is rejected |
+
+`source` is either
+
+| `source.type` | Other field | Notes |
+| --- | --- | --- |
+| `"upload"` | `upload_id` (string) | An id from `POST /v1/uploads` |
+| `"sketch_option"` | `sketch_option_id` (string) | An id from a sketch job's `result.options[].id` (`POST /v1/sketch-jobs`). The sketch's job must not have expired. It may still be running (other styles unfinished) |
+
+Mixing the fields (`type: "upload"` with a `sketch_option_id`, or the other way round), a missing id and an unknown `type` are `422`.
 
 `options` fields (all optional; `GET /v1/config` returns the defaults):
 
@@ -244,7 +341,31 @@ curl -si -X POST localhost:8000/v1/vector-jobs -H 'Content-Type: application/jso
 }
 ```
 
-**Errors:** 404 `not_found` (unknown or expired upload), 422 `validation_error` (for example a missing `source` or an invalid option).
+A vector job from an AI sketch (real run, the sketch came from the fake generator; it succeeded):
+
+```bash
+curl -si -X POST localhost:8000/v1/vector-jobs -H 'Content-Type: application/json' \
+     -d '{"source":{"type":"sketch_option","sketch_option_id":"opt_iapj2Lm2YF7lnHSQmg9d7g"},"options":{"formats":["svg"]}}'
+```
+
+**202**, with `Location: /v1/jobs/job_YfKHSz0pgdvvCNp0VAxRFe`
+
+```json
+{
+  "id": "job_YfKHSz0pgdvvCNp0VAxRFe",
+  "events_url": "/v1/jobs/job_YfKHSz0pgdvvCNp0VAxRFe/events",
+  "type": "vector",
+  "status": "queued",
+  "stage": null,
+  "progress": 0,
+  "created_at": "2026-12-10T19:46:13Z",
+  "finished_at": null,
+  "result": null,
+  "error": null
+}
+```
+
+**Errors:** 404 `not_found` (unknown or expired upload; or unknown, malformed or expired sketch option, `detail: "Sketch option not found"`), 422 `validation_error` (for example a missing `source` or an invalid option).
 
 ## GET /v1/jobs/{job_id}
 
@@ -315,7 +436,7 @@ curl -s localhost:8000/v1/jobs/job_e8zIrDllhjOfXy1EWFIYaz
 | --- | --- |
 | `id` | `job_` + 22 characters |
 | `events_url` | Path of the live progress stream for this job (`/v1/jobs/{id}/events`) |
-| `type` | `vector` |
+| `type` | `vector` or `sketch` |
 | `status` | See the status table above |
 | `stage` | `null` while queued, then the stages in the events section (`preparing` … `done`) |
 | `progress` | 0–100 |
@@ -341,6 +462,61 @@ curl -s localhost:8000/v1/jobs/job_e8zIrDllhjOfXy1EWFIYaz
 | `Buttons` | the `Buttons` group (absent with `separate_hardware: false`) |
 
 **404** `not_found` — unknown, malformed or expired job id.
+
+### A sketch job
+
+`type` is `sketch`. A real succeeded sketch job (three styles, from the fake generator), 1 s after it was created:
+
+```json
+{
+  "id": "job_CqIK2tNhQUa2eBlYPcrltF",
+  "events_url": "/v1/jobs/job_CqIK2tNhQUa2eBlYPcrltF/events",
+  "type": "sketch",
+  "status": "succeeded",
+  "stage": "done",
+  "progress": 100,
+  "created_at": "2026-12-10T19:46:04Z",
+  "finished_at": "2026-12-10T19:46:05Z",
+  "result": {
+    "options": [
+      {
+        "id": "opt_iapj2Lm2YF7lnHSQmg9d7g",
+        "style": "technical",
+        "image_url": "http://minio:9000/flat2vector/sketches/job_CqIK2tNhQUa2eBlYPcrltF/technical.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=minioadmin%2F20261210%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261210T194608Z&X-Amz-Expires=900&X-Amz-SignedHeaders=host&X-Amz-Signature=09495af7013f516bcb50a5c66099d61f975256cb839b1afe6b0a42510b4b75c3",
+        "width": 1024,
+        "height": 1024
+      },
+      {
+        "id": "opt_ZILQzd90kBxLqgTJQjAXp5",
+        "style": "clean",
+        "image_url": "http://minio:9000/flat2vector/sketches/job_CqIK2tNhQUa2eBlYPcrltF/clean.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=minioadmin%2F20261210%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261210T194608Z&X-Amz-Expires=900&X-Amz-SignedHeaders=host&X-Amz-Signature=6fd46c6afdc769c63af00a054d79194db5c172048a0bc60ab9a6be43fd8df408",
+        "width": 1024,
+        "height": 1024
+      },
+      {
+        "id": "opt_Y1meE5dwqLin7aEsGKFiDb",
+        "style": "bold",
+        "image_url": "http://minio:9000/flat2vector/sketches/job_CqIK2tNhQUa2eBlYPcrltF/bold.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=minioadmin%2F20261210%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261210T194608Z&X-Amz-Expires=900&X-Amz-SignedHeaders=host&X-Amz-Signature=dc0f143c9261c757e0a1b6813a651439f3f338c02a2a2203a6a9a6d71360f44d",
+        "width": 1024,
+        "height": 1024
+      }
+    ],
+    "failed_styles": []
+  },
+  "error": null
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `result.options[]` | One entry per sketch that was made, in the order technical, clean, bold |
+| `result.options[].id` | Sketch option id (`opt_…`); use it in `POST /v1/vector-jobs` or `GET /v1/sketch-options/{option_id}` |
+| `result.options[].style` | `technical`, `clean` or `bold` |
+| `result.options[].image_url` | Signed link to the 1024 x 1024 PNG, valid for 15 minutes; ask again for a fresh one |
+| `result.options[].width`, `height` | Image size in pixels (1024 x 1024) |
+| `result.failed_styles` | Requested styles that could not be made (`[]` when all worked), canonical order. The reason is only in the server logs |
+
+A sketch job has no `files`: `GET /v1/jobs/{job_id}/files/{format}` answers `404` for it. If every style fails the job is `failed` with one of the `ai_*` codes or `sketch_failed`. If a worker dies mid-way, the job can stay `running` until a clean-up job exists (B7).
 
 ## GET /v1/jobs/{job_id}/files/{format}
 
@@ -481,6 +657,46 @@ After the `completed` event the server closes the connection.
 
 `done` / 100 arrives only with the `completed` event (before B4 there was also a `done` progress event). A failed job ends with a `failed` event that keeps the stage and progress it had reached. Progress events are rate limited (about 4 a second) and several quick updates of the same stage are merged, but a stage is never skipped.
 
+**Stages of a sketch job**
+
+A sketch job has one stage, `generating` (message "Drawing flat sketches"). It starts at 10, then moves up each time one style is finished (made or given up on) and never passes 90; `completed` / `done` / 100 comes last. Retries of a style do not produce events.
+
+| Styles requested | `progress` values of the `generating` events | Last event |
+| --- | --- | --- |
+| 1 | 10, 90 | `completed` / `done` / 100 |
+| 2 | 10, 50, 90 | same |
+| 3 | 10, 36, 62, 88 | same |
+
+A real run (three styles, built-in fake generator) for `job_CqIK2tNhQUa2eBlYPcrltF`; the connection was opened right after the job was created:
+
+```
+id: 0
+event: progress
+data: {"seq":0,"type":"progress","status":"queued","stage":null,"progress":0,"message":null,"job_url":"/v1/jobs/job_CqIK2tNhQUa2eBlYPcrltF"}
+
+id: 1
+event: progress
+data: {"seq":1,"type":"progress","status":"running","stage":"generating","progress":10,"message":"Drawing flat sketches","job_url":"/v1/jobs/job_CqIK2tNhQUa2eBlYPcrltF"}
+
+id: 2
+event: progress
+data: {"seq":2,"type":"progress","status":"running","stage":"generating","progress":36,"message":"Drawing flat sketches","job_url":"/v1/jobs/job_CqIK2tNhQUa2eBlYPcrltF"}
+
+id: 3
+event: progress
+data: {"seq":3,"type":"progress","status":"running","stage":"generating","progress":62,"message":"Drawing flat sketches","job_url":"/v1/jobs/job_CqIK2tNhQUa2eBlYPcrltF"}
+
+id: 4
+event: progress
+data: {"seq":4,"type":"progress","status":"running","stage":"generating","progress":88,"message":"Drawing flat sketches","job_url":"/v1/jobs/job_CqIK2tNhQUa2eBlYPcrltF"}
+
+id: 5
+event: completed
+data: {"seq":5,"type":"completed","status":"succeeded","stage":"done","progress":100,"message":null,"job_url":"/v1/jobs/job_CqIK2tNhQUa2eBlYPcrltF"}
+```
+
+If every style fails, the stream ends with a `failed` event that keeps `stage: "generating"` and the progress it had reached; `message` is the error detail.
+
 **What the server sends when you connect**
 - The latest event it has for the job (kept in Redis for 1 hour). If the job has already finished you get exactly one event, the terminal one, and the stream closes.
 - If there is no stored event (the job is still queued, or the record expired), you get one snapshot built from the database with `id: 0`. A finished job gets its terminal event this way.
@@ -504,13 +720,13 @@ curl -N -H 'Last-Event-ID: 3' localhost:8000/v1/jobs/job_e8zIrDllhjOfXy1EWFIYaz/
 
 ## GET /v1/config
 
-Defaults and allowed values for the vector options, so a UI can build its form without hard-coding them. Only vector options for now.
+Defaults and allowed values for the vector options and the AI sketch jobs, so a UI can build its forms without hard-coding them.
 
 ```bash
 curl -s localhost:8000/v1/config
 ```
 
-**200**
+**200** (this capture is from a server started with `AI_ENABLED=true`)
 
 ```json
 {
@@ -534,9 +750,33 @@ curl -s localhost:8000/v1/config
       "png",
       "zip"
     ]
+  },
+  "sketch_jobs": {
+    "enabled": true,
+    "styles": [
+      "technical",
+      "clean",
+      "bold"
+    ],
+    "default_styles": [
+      "technical",
+      "clean",
+      "bold"
+    ],
+    "garment_types": [
+      "auto",
+      "polo",
+      "t_shirt",
+      "shirt",
+      "trousers",
+      "jacket"
+    ],
+    "default_garment_type": "auto"
   }
 }
 ```
+
+`sketch_jobs.enabled` is the server's `AI_ENABLED`; when it is `false`, `POST /v1/sketch-jobs` answers `503 ai_disabled`.
 
 ---
 
@@ -549,3 +789,4 @@ curl -s localhost:8000/v1/config
 | B2 | `POST /v1/vector-jobs`, `GET /v1/jobs/{job_id}`, `GET /v1/jobs/{job_id}/files/{format}` (`svg` only). Deviations from `docs/design.md`: no `events_url`, `options`, `sketch_option` or `warnings` yet; `result` exposes only `files`; job error codes `source_not_found`, `vectorize_failed`, `vectorize_timeout`, `worker_lost`, `internal_error`; `/readyz` does not check the vector worker |
 | B3 | `GET /v1/jobs/{job_id}/events` (SSE live progress over Redis pub/sub); `events_url` added to the job body. Deviations from `docs/design.md`: stages are the vectoriser's own (`preparing`, `ink`, `centre_lines`, `stitching`, `curves`, `writing`, `done`) rather than the design list; every event carries `seq, type, status, stage, progress, message, job_url`; a job's `stage`/`progress` in the database now follow the live progress |
 | B4 | `options` on `POST /v1/vector-jobs`, formats `pdf`, `eps`, `png`, `zip` on the files endpoint, `GET /v1/config`, `result.garments`, `result.layers`, `result.accuracy`; job error codes `export_failed`, `unsupported_format`. Deviations from `docs/design.md`: `outer_line_fill` is not supported (the script has no switch for it, so sending it is a `422`); `accuracy` is `{line_f1}` read from the script's `--report` (`null` if the report line is missing); `layers` is a list of `{name, paths}` in a fixed order with empty layers left out, and `garments` is a separate field; the `done` / 100 progress event is replaced by `exporting` / 90 (`done` now only comes with `completed`); the ZIP layout is flat plus `README.txt`; PNG is capped at 4096 px on the longest side; `/v1/config` only has the vector options (no limits, garment types or styles yet) |
+| B5 | `POST /v1/sketch-jobs`, `GET /v1/sketch-options/{option_id}`, sketch results on `GET /v1/jobs/{job_id}`, `source.type: "sketch_option"` on `POST /v1/vector-jobs`, `sketch_jobs` block on `GET /v1/config`; job error codes `ai_refused`, `ai_unavailable`, `ai_timeout`, `ai_request_rejected`, `sketch_failed`. **The sketch prompt (`app/features/sketch_jobs/prompts/technical_flat_v1.txt`) is a DRAFT written for this slice, not the project owner's own prompt text; it must be replaced before the sketches are judged.** The examples in this file come from the built-in fake generator because no Gemini key was configured (nothing here was produced by Gemini). Deviations from `docs/design.md`: `POST /v1/sketch-jobs` answers `503 ai_disabled` unless `AI_ENABLED=true` (off by default: there is no rate limit or AI budget until B6); `generating` is the only sketch stage (no `reading_image` / `finalizing`); `failed_styles` is a list of style names, with the per-style reason only in the logs; an AI request rejected by Gemini (bad key or request) is `ai_request_rejected` and is not retried; when every style fails with different reasons the job code is `sketch_failed`; the photo sent to Gemini is downscaled to 2048 px; `/v1/config` gains `sketch_jobs` (`enabled`, styles and garment types) |

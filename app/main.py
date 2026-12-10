@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.container import build_resources, close_resources
 from app.features.jobs import api as jobs_api
 from app.features.meta import api as meta_api
+from app.features.sketch_jobs import api as sketch_jobs_api
 from app.features.uploads import api as uploads_api
 from app.features.vector_jobs import api as vector_jobs_api
 from app.shared.config import Settings, get_settings
@@ -18,6 +19,7 @@ FEATURE_ROUTERS: list[APIRouter] = [
     uploads_api.router,
     vector_jobs_api.router,
     jobs_api.router,
+    sketch_jobs_api.router,
 ]  # each later slice appends its feature router
 
 
