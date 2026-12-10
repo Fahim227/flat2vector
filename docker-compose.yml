@@ -1,0 +1,84 @@
+x-app: &app
+  build: { context: ., dockerfile: docker/Dockerfile }
+  image: flat2vector-api:dev
+  env_file: .env
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: flat2vector
+    volumes: [pg:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d flat2vector"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  minio:
+    # Pinned by digest: the chainguard MinIO build (quay.io and Docker Hub minio/minio do not pull).
+    image: cgr.dev/chainguard/minio@sha256:f0c756e741c11dc1f85618403c28c39915cd5618ce41437aac80dfdfc4579d6d
+    command: server /data --console-address :9001
+    environment:
+      MINIO_ROOT_USER: ${R2_ACCESS_KEY_ID}
+      MINIO_ROOT_PASSWORD: ${R2_SECRET_ACCESS_KEY}
+    volumes: [minio:/data]
+
+  createbucket:
+    image: amazon/aws-cli:2.43.6
+    env_file: .env
+    environment:
+      AWS_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID}
+      AWS_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY}
+      AWS_DEFAULT_REGION: us-east-1
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        for i in $$(seq 1 30); do
+          if aws --endpoint-url "$$R2_ENDPOINT" s3api head-bucket --bucket "$$R2_BUCKET" 2>/dev/null \
+            || aws --endpoint-url "$$R2_ENDPOINT" s3api create-bucket --bucket "$$R2_BUCKET" 2>/dev/null; then
+            echo "bucket $$R2_BUCKET ready"
+            exit 0
+          fi
+          sleep 1
+        done
+        echo "bucket $$R2_BUCKET not ready after 30 attempts" >&2
+        exit 1
+    depends_on: [minio]
+    restart: "no"
+
+  migrate:
+    <<: *app
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres: { condition: service_healthy }
+    restart: "no"
+
+  api:
+    <<: *app
+    ports: ["8000:8000"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+
+  worker:
+    <<: *app
+    command:
+      ["celery", "-A", "app.workers.celery_app:celery_app", "worker", "-Q", "ai,vector,maintenance", "-c", "2", "--loglevel", "INFO"]
+    healthcheck: { disable: true }  # the image HEALTHCHECK probes the API's /healthz
+    depends_on:
+      redis: { condition: service_healthy }
+
+volumes:
+  pg: {}
+  minio: {}

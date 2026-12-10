@@ -37,7 +37,7 @@ dev = [
 [tool.ruff]
 line-length = 110
 target-version = "py312"
-extend-exclude = ["sketch2vector*.py"]   # extra: legacy root script must not be linted/formatted
+extend-exclude = ["sketch2vector*.py", "docs", "Flat to Vector*"]   # extra: legacy root script and docs (ruff formats markdown code blocks) are left alone
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM", "ASYNC", "RUF"]

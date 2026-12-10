@@ -1,0 +1,21 @@
+.git
+.venv
+.venv-legacy
+.env
+.idea
+.pipeline
+.mypy_cache
+.ruff_cache
+.pytest_cache
+.coverage
+**/__pycache__
+tests
+docs
+packages
+*.jpeg
+*.jpg
+*.png
+*.svg
+sketch2vector*.py
+requirements.txt
+Flat to Vector*

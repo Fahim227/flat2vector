@@ -1,0 +1,75 @@
+import io
+import json
+from collections.abc import Callable
+
+import httpx
+from fastapi import FastAPI
+
+from app.shared.config import Settings
+from app.shared.errors import DomainError, NotFound
+from app.shared.logging import configure_logging
+
+MakeApp = Callable[..., FastAPI]
+ClientFor = Callable[..., httpx.AsyncClient]
+
+
+class BoomError(DomainError):
+    code = "boom"
+    title = "BoomError happened"
+
+
+async def test_domain_error_maps_to_problem_json(make_app: MakeApp, client_for: ClientFor) -> None:
+    app = make_app([])
+
+    @app.get("/_boom")
+    async def _boom() -> None:
+        raise BoomError("it broke")
+
+    r = await client_for(app).get("/_boom")
+    assert r.status_code == 400
+    assert r.headers["content-type"] == "application/problem+json"
+    body = r.json()
+    assert body["code"] == "boom"
+    assert body["title"] == "BoomError happened"
+    assert body["detail"] == "it broke"
+    assert body["type"] == "https://flat2vector.app/errors/boom"
+    assert body["status"] == 400
+    assert body["request_id"] == r.headers["x-request-id"]
+
+
+async def test_not_found_maps_to_404(make_app: MakeApp, client_for: ClientFor) -> None:
+    app = make_app([])
+
+    @app.get("/_missing")
+    async def _missing() -> None:
+        raise NotFound("gone")
+
+    r = await client_for(app).get("/_missing")
+    assert r.status_code == 404
+    assert r.json()["code"] == "not_found"
+
+
+async def test_unhandled_exception_is_500_problem(
+    make_app: MakeApp, client_for: ClientFor, test_settings: Settings
+) -> None:
+    app = make_app([])
+
+    @app.get("/_kaboom")
+    async def _kaboom() -> None:
+        raise RuntimeError("kaboom")
+
+    stream = io.StringIO()
+    configure_logging(test_settings, stream=stream)
+    r = await client_for(app, raise_app_exceptions=False).get("/_kaboom", headers={"X-Request-Id": "rid-500"})
+    assert r.status_code == 500
+    assert r.headers["content-type"] == "application/problem+json"
+    assert r.headers["x-request-id"] == "rid-500"
+    body = r.json()
+    assert body["code"] == "internal_error"
+    assert body["request_id"] == "rid-500"
+    assert "kaboom" not in r.text
+    lines = [json.loads(ln) for ln in stream.getvalue().splitlines() if ln.strip()]
+    errors = [ln for ln in lines if ln["event"] == "unhandled_exception"]
+    assert len(errors) == 1
+    assert errors[0]["request_id"] == "rid-500"
+    assert "kaboom" in errors[0]["exception"]

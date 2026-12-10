@@ -1,0 +1,44 @@
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import APIRouter, FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.container import build_resources, close_resources
+from app.features.meta import api as meta_api
+from app.shared.config import Settings, get_settings
+from app.shared.http.middleware import RequestIdMiddleware
+from app.shared.http.problem import register_exception_handlers
+from app.shared.logging import configure_logging
+
+FEATURE_ROUTERS: list[APIRouter] = []  # each later slice appends its feature router
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    settings = settings if settings is not None else get_settings()
+    configure_logging(settings)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        app.state.resources = build_resources(settings)
+        try:
+            yield
+        finally:
+            await close_resources(app.state.resources)
+
+    app = FastAPI(title="Flat to Vector API", version="1.0.0", lifespan=lifespan)
+    app.state.settings = settings
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origins,
+        allow_methods=["GET", "POST"],
+        allow_headers=["*"],
+        expose_headers=["X-Request-Id", "Location", "Retry-After"],
+    )
+    # Added after CORS so it is outermost: preflight responses also carry X-Request-Id.
+    app.add_middleware(RequestIdMiddleware)
+    register_exception_handlers(app)
+    app.include_router(meta_api.router)
+    for router in FEATURE_ROUTERS:
+        app.include_router(router, prefix="/v1")
+    return app
