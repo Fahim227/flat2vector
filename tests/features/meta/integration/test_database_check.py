@@ -7,6 +7,7 @@ from testcontainers.community.postgres import PostgresContainer
 from app.features.meta.adapters.checks import DatabaseCheck
 from app.shared.config import Settings
 from app.shared.db.session import create_engine
+from tests.conftest import TEST_IP_SECRET
 
 pytestmark = pytest.mark.integration
 
@@ -18,7 +19,12 @@ def database_url() -> Iterator[str]:
 
 
 def _settings(database_url: str) -> Settings:
-    return Settings(database_url=database_url, redis_url="redis://localhost:6379/0", storage_backend="local")
+    return Settings(
+        database_url=database_url,
+        redis_url="redis://localhost:6379/0",
+        storage_backend="local",
+        ip_hash_secret=TEST_IP_SECRET,  # type: ignore[arg-type]
+    )
 
 
 async def test_database_check_up(database_url: str) -> None:

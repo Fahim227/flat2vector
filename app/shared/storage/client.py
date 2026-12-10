@@ -11,7 +11,7 @@ if TYPE_CHECKING:
     from mypy_boto3_s3 import S3Client
 
 
-def create_s3_client(settings: Settings) -> S3Client:
+def create_s3_client(settings: Settings, *, read_timeout: float = 2.0, max_attempts: int = 1) -> S3Client:
     if (
         settings.r2_endpoint is None
         or settings.r2_access_key_id is None
@@ -28,7 +28,7 @@ def create_s3_client(settings: Settings) -> S3Client:
             signature_version="s3v4",
             s3={"addressing_style": "path"},
             connect_timeout=1,
-            read_timeout=2,
-            retries={"max_attempts": 1, "mode": "standard"},
+            read_timeout=read_timeout,
+            retries={"max_attempts": max_attempts, "mode": "standard"},
         ),
     )

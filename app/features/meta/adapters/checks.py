@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import threading
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from celery import Celery
@@ -72,9 +74,11 @@ class WorkerCheck:
                 result.forget()
 
 
-class AlwaysUpCheck:
-    def __init__(self, name: str) -> None:
-        self.name = name
+class LocalStorageCheck:
+    name = "storage"
+
+    def __init__(self, root: Path) -> None:
+        self._root = root
 
     async def check(self) -> bool:
-        return True
+        return await asyncio.to_thread(lambda: self._root.is_dir() and os.access(self._root, os.W_OK))

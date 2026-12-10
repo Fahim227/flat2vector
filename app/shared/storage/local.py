@@ -1,0 +1,45 @@
+import asyncio
+import os
+from pathlib import Path
+
+from app.shared.ports import ObjectNotFound
+
+
+class LocalStorage:
+    """Filesystem-backed ObjectStorage and UrlSigner (shared across processes on one host)."""
+
+    def __init__(self, root: Path) -> None:
+        root.mkdir(parents=True, exist_ok=True)
+        self._root = root
+
+    @property
+    def root(self) -> Path:
+        return self._root
+
+    def _path(self, key: str) -> Path:
+        root = self._root.resolve()
+        path = (root / key).resolve()
+        if key == "" or not path.is_relative_to(root) or path == root:
+            raise ValueError("invalid key")
+        return path
+
+    async def put(self, key: str, data: bytes, content_type: str) -> None:
+        path = self._path(key)
+        await asyncio.to_thread(self._write, path, data)
+
+    @staticmethod
+    def _write(path: Path, data: bytes) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+
+    async def get(self, key: str) -> bytes:
+        path = self._path(key)
+        try:
+            return await asyncio.to_thread(path.read_bytes)
+        except FileNotFoundError as exc:
+            raise ObjectNotFound(key) from exc
+
+    def signed_url(self, key: str, ttl_seconds: int = 900) -> str:
+        return self._path(key).as_uri()

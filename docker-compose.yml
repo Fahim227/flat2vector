@@ -1,5 +1,4 @@
 x-app: &app
-  build: { context: ., dockerfile: docker/Dockerfile }
   image: flat2vector-api:dev
   env_file: .env
 
@@ -66,6 +65,7 @@ services:
 
   api:
     <<: *app
+    build: { context: ., dockerfile: docker/Dockerfile }
     ports: ["8000:8000"]
     depends_on:
       migrate: { condition: service_completed_successfully }

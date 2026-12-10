@@ -1,4 +1,5 @@
 from functools import lru_cache
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from pydantic import Field, SecretStr, ValidationError, field_validator, model_validator
@@ -27,6 +28,12 @@ class Settings(BaseSettings):
     r2_bucket: str | None = None
     r2_access_key_id: str | None = None
     r2_secret_access_key: SecretStr | None = None
+    ip_hash_secret: SecretStr = Field(description="HMAC-SHA256 secret for client IPs, >= 32 characters")
+    file_ttl_hours: int = Field(24, ge=0, description="Hours until uploads (and later job results) expire")
+    local_storage_dir: Path = Field(
+        Path("/tmp/flat2vector-storage"),
+        description="Used only when STORAGE_BACKEND=local",
+    )
     cors_origins: Annotated[list[str], NoDecode] = []
     env: Literal["dev", "test", "production"] = "dev"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = Field("INFO", description="Root log level")
@@ -47,6 +54,13 @@ class Settings(BaseSettings):
         if value is None or value == "":
             return value
         return _require_prefix(value, ("http://", "https://"))
+
+    @field_validator("ip_hash_secret")
+    @classmethod
+    def _check_ip_hash_secret(cls, value: SecretStr) -> SecretStr:
+        if len(value.get_secret_value()) < 32:
+            raise ValueError("must be at least 32 characters")
+        return value
 
     @field_validator("cors_origins", mode="before")
     @classmethod

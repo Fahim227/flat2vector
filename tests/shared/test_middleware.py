@@ -1,15 +1,15 @@
 import io
 import json
 import re
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 import httpx
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 
 from app.shared.config import Settings
-from app.shared.http.middleware import RequestIdMiddleware
+from app.shared.http.middleware import BodySizeLimitMiddleware, RequestIdMiddleware, _BodyTooLarge
 from app.shared.logging import configure_logging, request_id
 from tests.fakes import FakeCheck, SequenceIds
 
@@ -121,3 +121,86 @@ async def test_downstream_exception_is_logged_as_500_and_reraised(test_settings:
 async def test_request_id_contextvar_reset_after_request(make_app: MakeApp, client_for: ClientFor) -> None:
     await client_for(make_app(_ok())).get("/healthz", headers={"X-Request-Id": "abc"})
     assert request_id.get() is None
+
+
+def _limit_app() -> RequestIdMiddleware:
+    inner = FastAPI()
+
+    @inner.post("/echo")
+    async def echo(request: Request) -> dict[str, int]:
+        return {"n": len(await request.body())}
+
+    # Added the way create_app does it: inside the app's own middleware stack.
+    inner.add_middleware(BodySizeLimitMiddleware, max_bytes=100)
+    return RequestIdMiddleware(inner, SequenceIds())
+
+
+def _limit_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=_limit_app()), base_url="http://test")
+
+
+async def test_body_limit_rejects_declared_content_length() -> None:
+    async with _limit_client() as client:
+        r = await client.post("/echo", content=b"x" * 101)
+    assert r.status_code == 413
+    assert r.headers["content-type"] == "application/problem+json"
+    body = r.json()
+    assert body["code"] == "file_too_large"
+    assert body["request_id"] == "req_test_1" == r.headers["x-request-id"]
+
+
+async def test_body_limit_rejects_chunked_body_without_content_length() -> None:
+    async def chunks() -> AsyncIterator[bytes]:
+        yield b"x" * 60
+        yield b"x" * 41
+
+    async with _limit_client() as client:
+        r = await client.post("/echo", content=chunks())
+    assert r.status_code == 413
+    assert r.json()["code"] == "file_too_large"
+
+
+async def test_body_limit_allows_body_at_limit() -> None:
+    async with _limit_client() as client:
+        r = await client.post("/echo", content=b"x" * 100)
+    assert r.status_code == 200
+    assert r.json() == {"n": 100}
+
+
+async def test_body_limit_unparseable_content_length_passes_through() -> None:
+    seen: list[str] = []
+
+    async def inner(scope: Any, receive: Any, send: Any) -> None:
+        seen.append("called")
+
+    mw = BodySizeLimitMiddleware(inner, max_bytes=10)
+    scope = {"type": "http", "headers": [(b"content-length", b"abc")], "method": "POST", "path": "/"}
+    await mw(scope, None, None)  # type: ignore[arg-type]
+    assert seen == ["called"]
+
+
+async def test_body_limit_lifespan_scope_passes_through() -> None:
+    seen: list[str] = []
+
+    async def inner(scope: Any, receive: Any, send: Any) -> None:
+        seen.append(str(scope["type"]))
+
+    await BodySizeLimitMiddleware(inner)({"type": "lifespan"}, None, None)  # type: ignore[arg-type]
+    assert seen == ["lifespan"]
+
+
+async def test_body_limit_reraises_when_response_already_started() -> None:
+    async def inner(scope: Any, receive: Any, send: Any) -> None:
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await receive()
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"x" * 11, "more_body": False}
+
+    async def send(message: Any) -> None:
+        return None
+
+    mw = BodySizeLimitMiddleware(inner, max_bytes=10)
+    scope = {"type": "http", "headers": [], "method": "POST", "path": "/"}
+    with pytest.raises(_BodyTooLarge):
+        await mw(scope, receive, send)

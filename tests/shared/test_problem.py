@@ -73,3 +73,21 @@ async def test_unhandled_exception_is_500_problem(
     assert len(errors) == 1
     assert errors[0]["request_id"] == "rid-500"
     assert "kaboom" in errors[0]["exception"]
+
+
+async def test_request_validation_error_maps_to_422_problem(make_app: MakeApp, client_for: ClientFor) -> None:
+    app = make_app([])
+
+    @app.get("/_needs_q")
+    async def _needs_q(q: int) -> dict[str, int]:
+        return {"q": q}
+
+    r = await client_for(app).get("/_needs_q", params={"q": "not-a-number"})
+    assert r.status_code == 422
+    assert r.headers["content-type"] == "application/problem+json"
+    body = r.json()
+    assert body["code"] == "validation_error"
+    assert body["request_id"] == r.headers["x-request-id"]
+    assert body["errors"][0]["loc"] == ["query", "q"]
+    assert "input" not in body["errors"][0]
+    assert "not-a-number" not in r.text

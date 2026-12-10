@@ -9,6 +9,7 @@ from testcontainers.community.minio import MinioContainer
 from app.features.meta.adapters.checks import StorageCheck
 from app.shared.config import Settings
 from app.shared.storage.client import create_s3_client
+from tests.conftest import TEST_IP_SECRET
 
 pytestmark = pytest.mark.integration
 
@@ -38,6 +39,7 @@ def _settings(endpoint: str) -> Settings:
         r2_bucket="checks",
         r2_access_key_id=ACCESS_KEY,
         r2_secret_access_key=SECRET_KEY,  # type: ignore[arg-type]
+        ip_hash_secret=TEST_IP_SECRET,  # type: ignore[arg-type]
     )
 
 

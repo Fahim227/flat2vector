@@ -1,8 +1,9 @@
+from pathlib import Path
 from typing import Any, cast
 
 import pytest
 
-from app.features.meta.adapters.checks import AlwaysUpCheck, StorageCheck
+from app.features.meta.adapters.checks import LocalStorageCheck, StorageCheck
 
 
 class _StubS3:
@@ -29,7 +30,11 @@ async def test_storage_check_propagates_error() -> None:
         await StorageCheck(cast(Any, stub), "b").check()
 
 
-async def test_always_up_check() -> None:
-    check = AlwaysUpCheck("storage")
+async def test_local_storage_check_up_for_writable_directory(tmp_path: Path) -> None:
+    check = LocalStorageCheck(tmp_path)
     assert check.name == "storage"
     assert await check.check() is True
+
+
+async def test_local_storage_check_down_for_missing_path(tmp_path: Path) -> None:
+    assert await LocalStorageCheck(tmp_path / "missing").check() is False

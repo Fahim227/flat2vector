@@ -10,6 +10,8 @@ from app.features.meta.service import ReadinessService
 from app.main import create_app
 from app.shared.config import Settings, get_settings
 
+TEST_IP_SECRET = "t" * 32
+
 ENV_VARS = (
     "DATABASE_URL",
     "REDIS_URL",
@@ -18,6 +20,9 @@ ENV_VARS = (
     "R2_BUCKET",
     "R2_ACCESS_KEY_ID",
     "R2_SECRET_ACCESS_KEY",
+    "IP_HASH_SECRET",
+    "FILE_TTL_HOURS",
+    "LOCAL_STORAGE_DIR",
     "CORS_ORIGINS",
     "ENV",
     "LOG_LEVEL",
@@ -40,6 +45,7 @@ def test_settings() -> Settings:
         r2_bucket="test",
         r2_access_key_id="k",
         r2_secret_access_key="s",  # type: ignore[arg-type]
+        ip_hash_secret=TEST_IP_SECRET,  # type: ignore[arg-type]
         cors_origins=["http://allowed.test"],
     )
 

@@ -6,12 +6,13 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.container import build_resources, close_resources
 from app.features.meta import api as meta_api
+from app.features.uploads import api as uploads_api
 from app.shared.config import Settings, get_settings
-from app.shared.http.middleware import RequestIdMiddleware
+from app.shared.http.middleware import BodySizeLimitMiddleware, RequestIdMiddleware
 from app.shared.http.problem import register_exception_handlers
 from app.shared.logging import configure_logging
 
-FEATURE_ROUTERS: list[APIRouter] = []  # each later slice appends its feature router
+FEATURE_ROUTERS: list[APIRouter] = [uploads_api.router]  # each later slice appends its feature router
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -28,6 +29,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(title="Flat to Vector API", version="1.0.0", lifespan=lifespan)
     app.state.settings = settings
+    app.add_middleware(BodySizeLimitMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins,

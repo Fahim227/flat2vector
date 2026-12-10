@@ -11,6 +11,7 @@ from app.features.meta.adapters.checks import RedisCheck, WorkerCheck
 from app.features.meta.tasks import PING_QUEUE, PING_TASK_NAME
 from app.shared.config import Settings
 from app.workers.config import create_celery
+from tests.conftest import TEST_IP_SECRET
 
 pytestmark = pytest.mark.integration
 
@@ -25,7 +26,10 @@ def redis_url() -> Iterator[str]:
 
 def _settings(redis_url: str) -> Settings:
     return Settings(
-        database_url="postgresql+asyncpg://u:p@localhost/db", redis_url=redis_url, storage_backend="local"
+        database_url="postgresql+asyncpg://u:p@localhost/db",
+        redis_url=redis_url,
+        storage_backend="local",
+        ip_hash_secret=TEST_IP_SECRET,  # type: ignore[arg-type]
     )
 
 
