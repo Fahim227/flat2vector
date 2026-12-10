@@ -1,8 +1,6 @@
 import time
-from collections.abc import Iterator
 
 import pytest
-from testcontainers.community.postgres import PostgresContainer
 
 from app.features.meta.adapters.checks import DatabaseCheck
 from app.shared.config import Settings
@@ -10,12 +8,6 @@ from app.shared.db.session import create_engine
 from tests.conftest import TEST_IP_SECRET
 
 pytestmark = pytest.mark.integration
-
-
-@pytest.fixture(scope="module")
-def database_url() -> Iterator[str]:
-    with PostgresContainer("postgres:16-alpine", driver="asyncpg") as pg:
-        yield pg.get_connection_url()
 
 
 def _settings(database_url: str) -> Settings:

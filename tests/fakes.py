@@ -1,13 +1,15 @@
 import asyncio
 import copy
+import dataclasses
 import itertools
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from datetime import datetime
 from types import TracebackType
 from typing import Any, Self
 
-from app.features.jobs.domain import Job
-from app.features.jobs.ports import ProgressCallback
+from app.features.jobs.domain import Job, ProgressEvent
+from app.features.jobs.ports import ProgressCallback, ProgressSubscription
 from app.features.uploads.domain import ImageKind, Upload
 from app.features.vector_jobs.domain import SourceImage, VectorOptions, VectorOutput
 from app.shared.errors import NotFound
@@ -272,3 +274,83 @@ class FakeCelery:
 
     def send_task(self, name: str, **kwargs: Any) -> None:
         self.sent.append({"name": name, **kwargs})
+
+
+class FakeProgressSubscription:
+    def __init__(self) -> None:
+        self.queue: asyncio.Queue[ProgressEvent | Exception] = asyncio.Queue()
+
+    async def events(self, heartbeat_s: float) -> AsyncIterator[ProgressEvent | None]:
+        while True:
+            try:
+                item = await asyncio.wait_for(self.queue.get(), heartbeat_s)
+            except TimeoutError:
+                yield None
+                continue
+            if isinstance(item, Exception):
+                raise item
+            yield item
+
+
+class FakeProgressBus:
+    def __init__(self) -> None:
+        self.published: list[tuple[str, ProgressEvent]] = []
+        self.fail_publish: Exception | None = None
+        self.fail_last: Exception | None = None
+        self.fail_subscribe: Exception | None = None
+        self.active_subscriptions = 0
+        self.on_subscribe: Callable[[str], Awaitable[None] | None] | None = None
+        self._seqs: dict[str, int] = {}
+        self._last: dict[str, ProgressEvent] = {}
+        self._subs: dict[str, list[FakeProgressSubscription]] = {}
+        self.on_publish: Callable[[str, ProgressEvent], Any] | None = None
+
+    async def publish(self, job_id: str, event: ProgressEvent) -> ProgressEvent:
+        if self.fail_publish is not None:
+            raise self.fail_publish
+        seq = self._seqs.get(job_id, 0) + 1
+        self._seqs[job_id] = seq
+        stamped = dataclasses.replace(event, seq=seq)
+        self._last[job_id] = stamped
+        self.published.append((job_id, stamped))
+        if self.on_publish is not None:
+            result = self.on_publish(job_id, stamped)
+            if asyncio.iscoroutine(result):
+                await result
+        for sub in self._subs.get(job_id, []):
+            sub.queue.put_nowait(stamped)
+        return stamped
+
+    async def last(self, job_id: str) -> ProgressEvent | None:
+        if self.fail_last is not None:
+            raise self.fail_last
+        return self._last.get(job_id)
+
+    @asynccontextmanager
+    async def subscribe(self, job_id: str) -> AsyncIterator[ProgressSubscription]:
+        if self.fail_subscribe is not None:
+            raise self.fail_subscribe
+        sub = FakeProgressSubscription()
+        self._subs.setdefault(job_id, []).append(sub)
+        self.active_subscriptions += 1
+        try:
+            if self.on_subscribe is not None:
+                result = self.on_subscribe(job_id)
+                if asyncio.iscoroutine(result):
+                    await result
+            yield sub
+        finally:
+            self._subs[job_id].remove(sub)
+            self.active_subscriptions -= 1
+
+    def seed_last(self, job_id: str, event: ProgressEvent) -> None:
+        """Set ``last`` (and the seq counter) without notifying subscribers."""
+        self._last[job_id] = event
+        self._seqs[job_id] = max(self._seqs.get(job_id, 0), event.seq)
+
+    def break_subscriptions(self, job_id: str, exc: Exception) -> None:
+        for sub in self._subs.get(job_id, []):
+            sub.queue.put_nowait(exc)
+
+    def events_for(self, job_id: str) -> list[ProgressEvent]:
+        return [ev for jid, ev in self.published if jid == job_id]

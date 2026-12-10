@@ -1,10 +1,18 @@
-from collections.abc import Callable
+import re
+from collections.abc import AsyncGenerator, Callable
 
-from app.features.jobs.domain import JOB_ID_RE, Job
-from app.features.jobs.ports import JobsUnitOfWork
+import structlog
+
+from app.features.jobs.domain import JOB_ID_RE, Job, ProgressEvent
+from app.features.jobs.ports import JobsUnitOfWork, ProgressBus, ProgressBusUnavailable
 from app.features.jobs.state_machine import JobStatus
 from app.shared.errors import InvalidState, NotFound
 from app.shared.ports import Clock, UrlSigner
+
+log = structlog.get_logger(__name__)
+
+SSE_HEARTBEAT_S = 15.0
+_EVENT_ID_RE = re.compile(r"^\d{1,18}$")
 
 
 class JobQueryService:
@@ -31,3 +39,76 @@ class JobQueryService:
         if key is None:
             raise NotFound("File not found")
         return self._signer.signed_url(key, download_name=f"{job.id}.{fmt}")
+
+
+class JobEventsService:
+    def __init__(
+        self, queries: JobQueryService, bus: ProgressBus, heartbeat_s: float = SSE_HEARTBEAT_S
+    ) -> None:
+        self._queries = queries
+        self._bus = bus
+        self._heartbeat_s = heartbeat_s
+
+    async def open(self, job_id: str, last_event_id: str | None) -> AsyncGenerator[ProgressEvent | None]:
+        """Raise NotFound now (malformed/unknown/expired); otherwise return the not-yet-started stream."""
+        await self._queries.get(job_id)
+        after = int(last_event_id) if last_event_id and _EVENT_ID_RE.fullmatch(last_event_id) else 0
+        return self._stream(job_id, after)
+
+    async def _fresh(self, job_id: str) -> Job | None:
+        try:
+            return await self._queries.get(job_id)
+        except NotFound:
+            return None
+
+    async def _stream(self, job_id: str, after: int) -> AsyncGenerator[ProgressEvent | None]:
+        """Yields events in order; ``None`` is a heartbeat."""
+        sent = after
+        yielded = False
+        try:
+            async with self._bus.subscribe(job_id) as sub:
+                last = await self._bus.last(job_id)
+                job = await self._fresh(job_id)
+                if job is None:
+                    return
+                if job.status.is_terminal and (last is None or not last.is_terminal):
+                    yield ProgressEvent.from_job(job)
+                    return
+                if last is None:
+                    yielded = True
+                    yield ProgressEvent.from_job(job)
+                elif last.is_terminal:
+                    yield last
+                    return
+                elif last.seq > sent:
+                    yielded = True
+                    sent = last.seq
+                    yield last
+                async for ev in sub.events(self._heartbeat_s):
+                    if ev is None:
+                        try:
+                            current = await self._fresh(job_id)
+                        except Exception:
+                            log.warning("job_events_recheck_failed", exc_info=True)
+                            yield None
+                            continue
+                        if current is None:
+                            return
+                        if current.status.is_terminal:
+                            yield ProgressEvent.from_job(current)
+                            return
+                        yield None
+                        continue
+                    if ev.seq <= sent:
+                        continue
+                    sent = ev.seq
+                    yielded = True
+                    yield ev
+                    if ev.is_terminal:
+                        return
+        except ProgressBusUnavailable:
+            log.warning("job_events_bus_unavailable", exc_info=True)
+            if not yielded:
+                current = await self._fresh(job_id)
+                if current is not None:
+                    yield ProgressEvent.from_job(current)

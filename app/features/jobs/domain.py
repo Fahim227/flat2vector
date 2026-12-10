@@ -104,3 +104,44 @@ class Job:
 
     def is_expired(self, now: datetime) -> bool:
         return now >= self.expires_at
+
+
+class EventType(StrEnum):
+    PROGRESS = "progress"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELED = "canceled"
+
+
+_TERMINAL_EVENT_TYPES = {
+    JobStatus.SUCCEEDED: EventType.COMPLETED,
+    JobStatus.FAILED: EventType.FAILED,
+    JobStatus.CANCELED: EventType.CANCELED,
+}
+
+
+@dataclass(frozen=True)
+class ProgressEvent:
+    seq: int  # 0 = not yet published / synthesized from the DB
+    type: EventType
+    status: JobStatus
+    stage: str | None
+    progress: int
+    message: str | None
+
+    @property
+    def is_terminal(self) -> bool:
+        return self.type is not EventType.PROGRESS
+
+    @classmethod
+    def from_job(cls, job: Job, *, message: str | None = None, seq: int = 0) -> Self:
+        if message is None and job.status is JobStatus.FAILED and job.error is not None:
+            message = job.error.detail
+        return cls(
+            seq=seq,
+            type=_TERMINAL_EVENT_TYPES.get(job.status, EventType.PROGRESS),
+            status=job.status,
+            stage=job.stage,
+            progress=job.progress,
+            message=message,
+        )

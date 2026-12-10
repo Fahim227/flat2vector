@@ -61,6 +61,7 @@ async def test_get_queued(make_env: Callable[..., Env], client_for: ClientFor) -
     assert r.status_code == 200
     assert r.json() == {
         "id": JOB_ID,
+        "events_url": f"/v1/jobs/{JOB_ID}/events",
         "type": "vector",
         "status": "queued",
         "stage": None,

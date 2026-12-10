@@ -4,7 +4,7 @@ What the API does **today**, as built. `docs/design.md` describes the target des
 
 - **Base URL (local):** `http://localhost:8000`
 - **Interactive docs:** `http://localhost:8000/docs` (Swagger), schema at `/openapi.json`
-- **Last updated:** slice B2 (tag `b2`)
+- **Last updated:** slice B3 (tag `b3`)
 
 | Method | Path | Purpose | Since |
 | --- | --- | --- | --- |
@@ -15,6 +15,7 @@ What the API does **today**, as built. `docs/design.md` describes the target des
 | POST | `/v1/vector-jobs` | Start converting an upload to SVG | B2 |
 | GET | `/v1/jobs/{job_id}` | Poll a job's status and result | B2 |
 | GET | `/v1/jobs/{job_id}/files/{format}` | Download a finished job's file | B2 |
+| GET | `/v1/jobs/{job_id}/events` | Live job progress (Server-Sent Events) | B3 |
 
 ## Conventions
 
@@ -163,7 +164,7 @@ curl -s localhost:8000/v1/uploads/upl_as0OYb1H5mi5Lo3QcmLoDn
 
 ## Jobs
 
-Conversions run in the background as **jobs**. Creating one returns `202` straight away; poll `GET /v1/jobs/{job_id}` until `status` is terminal, then download the file.
+Conversions run in the background as **jobs**. Creating one returns `202` straight away. Follow it live with `GET /v1/jobs/{job_id}/events` (SSE), or poll `GET /v1/jobs/{job_id}` until `status` is terminal, then download the file.
 
 The vector conversion runs the project's `sketch2vector_v3.py` with its default settings. There are no options in B2.
 
@@ -177,7 +178,7 @@ The vector conversion runs the project's `sketch2vector_v3.py` with its default 
 | `failed` | Done; `error` says why | — (terminal) |
 | `canceled` | Stopped (no cancel endpoint yet) | — (terminal) |
 
-**Progress.** In B2 a poll sees `queued` / `null` / `0` → `running` / `preparing` / `0` → `succeeded` / `done` / `100`. Live stages and percentages come in B3.
+**Progress.** A job reports a `stage` and a `progress` (0–100). The stage list for vector jobs is in the events section below. `GET /v1/jobs/{job_id}` shows the latest stage and progress saved to the database (saved at most once a second while running); the events stream is the live view.
 
 **Job failures are not HTTP errors.** `GET /v1/jobs/{job_id}` still returns `200`; the job has `status: "failed"` and an `error`:
 
@@ -213,16 +214,17 @@ curl -si -X POST localhost:8000/v1/vector-jobs -H 'Content-Type: application/jso
      -d '{"source":{"type":"upload","upload_id":"upl_H9DBsQ5O2plA24igwlkyOP"}}'
 ```
 
-**202**, with `Location: /v1/jobs/job_sWlYg5CvfaxpPFmoeC19IE`
+**202**, with `Location: /v1/jobs/job_i4MVG5OkQIfAf4oRPnHsf2`
 
 ```json
 {
-  "id": "job_sWlYg5CvfaxpPFmoeC19IE",
+  "id": "job_i4MVG5OkQIfAf4oRPnHsf2",
+  "events_url": "/v1/jobs/job_i4MVG5OkQIfAf4oRPnHsf2/events",
   "type": "vector",
   "status": "queued",
   "stage": null,
   "progress": 0,
-  "created_at": "2026-12-10T18:35:53Z",
+  "created_at": "2026-12-10T18:52:33Z",
   "finished_at": null,
   "result": null,
   "error": null
@@ -242,6 +244,7 @@ curl -s localhost:8000/v1/jobs/job_sWlYg5CvfaxpPFmoeC19IE
 ```json
 {
   "id": "job_sWlYg5CvfaxpPFmoeC19IE",
+  "events_url": "/v1/jobs/job_sWlYg5CvfaxpPFmoeC19IE/events",
   "type": "vector",
   "status": "succeeded",
   "stage": "done",
@@ -256,9 +259,10 @@ curl -s localhost:8000/v1/jobs/job_sWlYg5CvfaxpPFmoeC19IE
 | Field | Meaning |
 | --- | --- |
 | `id` | `job_` + 22 characters |
+| `events_url` | Path of the live progress stream for this job (`/v1/jobs/{id}/events`) |
 | `type` | `vector` |
 | `status` | See the status table above |
-| `stage` | `null` while queued, then `preparing`, then `done` |
+| `stage` | `null` while queued, then the stages in the events section (`preparing` … `done`) |
 | `progress` | 0–100 |
 | `created_at`, `finished_at` | `finished_at` is `null` until the job is terminal |
 | `result` | Only when `succeeded`: `files` maps each format to its download path |
@@ -287,6 +291,118 @@ curl -si localhost:8000/v1/jobs/job_sWlYg5CvfaxpPFmoeC19IE/files/svg
 > docker compose exec -T api python -c "import sys,urllib.request as u; sys.stdout.buffer.write(u.urlopen(sys.argv[1]).read())" "$LOC" > out.svg
 > ```
 
+## GET /v1/jobs/{job_id}/events
+
+Live progress of a job as **Server-Sent Events** (`text/event-stream`). It works for any job, in any state. The stream ends by itself after the last event, so a client that is not an `EventSource` can simply read until the connection closes.
+
+```bash
+curl -N -i localhost:8000/v1/jobs/job_i4MVG5OkQIfAf4oRPnHsf2/events
+```
+
+A real run for `jacket_1.jpeg`, connected right after the job was created (the worker had not started yet, so the first event is the database snapshot with `id: 0`):
+
+```
+HTTP/1.1 200 OK
+cache-control: no-cache
+x-accel-buffering: no
+content-type: text/event-stream; charset=utf-8
+x-request-id: req_HHLokeARW08eGMOBhZCPb8
+transfer-encoding: chunked
+
+id: 0
+event: progress
+data: {"seq":0,"type":"progress","status":"queued","stage":null,"progress":0,"message":null,"job_url":"/v1/jobs/job_i4MVG5OkQIfAf4oRPnHsf2"}
+
+id: 1
+event: progress
+data: {"seq":1,"type":"progress","status":"running","stage":"preparing","progress":0,"message":"Preparing","job_url":"/v1/jobs/job_i4MVG5OkQIfAf4oRPnHsf2"}
+
+id: 2
+event: progress
+data: {"seq":2,"type":"progress","status":"running","stage":"ink","progress":5,"message":"Ink","job_url":"/v1/jobs/job_i4MVG5OkQIfAf4oRPnHsf2"}
+
+id: 3
+event: progress
+data: {"seq":3,"type":"progress","status":"running","stage":"centre_lines","progress":15,"message":"Centre lines","job_url":"/v1/jobs/job_i4MVG5OkQIfAf4oRPnHsf2"}
+
+id: 4
+event: progress
+data: {"seq":4,"type":"progress","status":"running","stage":"stitching","progress":35,"message":"Weights, stitching, details","job_url":"/v1/jobs/job_i4MVG5OkQIfAf4oRPnHsf2"}
+
+id: 5
+event: progress
+data: {"seq":5,"type":"progress","status":"running","stage":"curves","progress":60,"message":"Curves","job_url":"/v1/jobs/job_i4MVG5OkQIfAf4oRPnHsf2"}
+
+id: 6
+event: progress
+data: {"seq":6,"type":"progress","status":"running","stage":"writing","progress":85,"message":"Writing SVG","job_url":"/v1/jobs/job_i4MVG5OkQIfAf4oRPnHsf2"}
+
+id: 7
+event: progress
+data: {"seq":7,"type":"progress","status":"running","stage":"done","progress":100,"message":"Done","job_url":"/v1/jobs/job_i4MVG5OkQIfAf4oRPnHsf2"}
+
+id: 8
+event: completed
+data: {"seq":8,"type":"completed","status":"succeeded","stage":"done","progress":100,"message":null,"job_url":"/v1/jobs/job_i4MVG5OkQIfAf4oRPnHsf2"}
+```
+
+After the `completed` event the server closes the connection.
+
+**Event types** (the SSE `event:` field, repeated in `data.type`)
+
+| `type` | Meaning | Last event? |
+| --- | --- | --- |
+| `progress` | The job is queued or running; `stage` and `progress` moved | no |
+| `completed` | The job succeeded; download from `result.files` on the job | yes |
+| `failed` | The job failed; `message` is the error detail (`GET /v1/jobs/{job_id}` has the error `code`) | yes |
+| `canceled` | The job was canceled (no cancel endpoint yet) | yes |
+
+**`data` fields** (single-line JSON)
+
+| Field | Meaning |
+| --- | --- |
+| `seq` | Same as the SSE `id`. Increases within a job; treat it as an opaque, increasing number (it can skip) |
+| `type` | See above |
+| `status` | `queued`, `running`, `succeeded`, `failed` or `canceled` |
+| `stage` | Current stage, or `null` before the job starts |
+| `progress` | 0–100, never goes down |
+| `message` | Human-readable stage label; for `failed`, the error detail; otherwise `null` |
+| `job_url` | `/v1/jobs/{job_id}` |
+
+**Stages of a vector job**
+
+| Event | `stage` | `progress` | `message` |
+| --- | --- | --- | --- |
+| progress | `preparing` | 0 | Preparing |
+| progress | `ink` | 5 | Ink |
+| progress | `centre_lines` | 15 | Centre lines |
+| progress | `stitching` | 35 | Weights, stitching, details |
+| progress | `curves` | 60 | Curves |
+| progress | `writing` | 85 | Writing SVG |
+| progress | `done` | 100 | Done (the SVG is still being stored; the job is still `running`) |
+| completed | `done` | 100 | `null` |
+
+A failed job ends with a `failed` event that keeps the stage and progress it had reached. Progress events are rate limited (about 4 a second) and several quick updates of the same stage are merged, but a stage is never skipped.
+
+**What the server sends when you connect**
+- The latest event it has for the job (kept in Redis for 1 hour). If the job has already finished you get exactly one event, the terminal one, and the stream closes.
+- If there is no stored event (the job is still queued, or the record expired), you get one snapshot built from the database with `id: 0`. A finished job gets its terminal event this way.
+- Then live events, until a terminal one.
+- A `: ping` comment line every 15 seconds of silence. Each time, the server also re-checks the database; if the job has finished it sends the terminal event and closes, so a lost update cannot leave a client waiting for ever.
+
+**Resuming.** An `EventSource` that reconnects sends `Last-Event-ID`. Events with an id up to that value are not sent again, but a terminal event is always sent, so a reconnecting client still learns how the job ended. An empty or invalid `Last-Event-ID` is ignored.
+
+```bash
+curl -N -H 'Last-Event-ID: 2' localhost:8000/v1/jobs/job_gSSs9XvtvHmxe5qkv9rsva/events   # ids 3 … 8 only
+curl -N -H 'Last-Event-ID: 3' localhost:8000/v1/jobs/job_i4MVG5OkQIfAf4oRPnHsf2/events   # finished job: only id 8, completed
+```
+
+**Redis down.** There is no `503`. The stream sends the job's current state from the database and closes; for a running job the client reconnects and gets another snapshot (this is polling). If Redis fails while you are connected, the stream closes and `EventSource` reconnects with `Last-Event-ID`.
+
+**Response headers:** `Content-Type: text/event-stream; charset=utf-8`, `Cache-Control: no-cache`, `X-Accel-Buffering: no` (so nginx does not buffer), plus `X-Request-Id`. There is no rate limit on this endpoint yet.
+
+**404** `not_found` (problem+json, nothing is streamed) — unknown, malformed or expired job id.
+
 ---
 
 ## Changelog
@@ -296,3 +412,4 @@ curl -si localhost:8000/v1/jobs/job_sWlYg5CvfaxpPFmoeC19IE/files/svg
 | B0 | `GET /healthz`, `GET /readyz` |
 | B1 | `POST /v1/uploads`, `GET /v1/uploads/{upload_id}`; `declared_kind` is a required field (deviation from `docs/design.md`, where the kind was only detected) |
 | B2 | `POST /v1/vector-jobs`, `GET /v1/jobs/{job_id}`, `GET /v1/jobs/{job_id}/files/{format}` (`svg` only). Deviations from `docs/design.md`: no `events_url`, `options`, `sketch_option` or `warnings` yet; `result` exposes only `files`; job error codes `source_not_found`, `vectorize_failed`, `vectorize_timeout`, `worker_lost`, `internal_error`; `/readyz` does not check the vector worker |
+| B3 | `GET /v1/jobs/{job_id}/events` (SSE live progress over Redis pub/sub); `events_url` added to the job body. Deviations from `docs/design.md`: stages are the vectoriser's own (`preparing`, `ink`, `centre_lines`, `stitching`, `curves`, `writing`, `done`) rather than the design list; every event carries `seq, type, status, stage, progress, message, job_url`; a job's `stage`/`progress` in the database now follow the live progress |

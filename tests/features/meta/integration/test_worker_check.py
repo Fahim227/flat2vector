@@ -1,11 +1,9 @@
 import time
-from collections.abc import Iterator
 
 import pytest
 from celery.contrib.testing.worker import start_worker
 from redis.asyncio import Redis
 from redis.exceptions import ConnectionError as RedisConnectionError
-from testcontainers.community.redis import RedisContainer
 
 from app.features.meta.adapters.checks import RedisCheck, WorkerCheck
 from app.features.meta.tasks import PING_QUEUE, PING_TASK_NAME
@@ -14,14 +12,6 @@ from app.workers.config import create_celery
 from tests.conftest import TEST_IP_SECRET
 
 pytestmark = pytest.mark.integration
-
-
-@pytest.fixture(scope="module")
-def redis_url() -> Iterator[str]:
-    with RedisContainer("redis:7-alpine") as container:
-        host = container.get_container_host_ip()
-        port = container.get_exposed_port(6379)
-        yield f"redis://{host}:{port}/0"
 
 
 def _settings(redis_url: str) -> Settings:

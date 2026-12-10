@@ -14,7 +14,18 @@ from tests.fakes import FakeClock, FakeIds, FakeJobQueue, FakeSourceResolver, Jo
 
 ClientFor = Callable[..., httpx.AsyncClient]
 UPLOAD_ID = "upl_" + "1".zfill(22)
-OUT_KEYS = {"id", "type", "status", "stage", "progress", "created_at", "finished_at", "result", "error"}
+OUT_KEYS = {
+    "id",
+    "events_url",
+    "type",
+    "status",
+    "stage",
+    "progress",
+    "created_at",
+    "finished_at",
+    "result",
+    "error",
+}
 
 
 class Env:
@@ -50,6 +61,7 @@ async def test_create_returns_202_with_location(env: Env, client_for: ClientFor)
     assert set(body) == OUT_KEYS
     job_id = "job_" + "1".zfill(22)
     assert body["id"] == job_id
+    assert body["events_url"] == f"/v1/jobs/{job_id}/events"
     assert (body["type"], body["status"], body["stage"], body["progress"]) == ("vector", "queued", None, 0)
     assert body["created_at"] == "2026-01-01T12:00:00Z"
     assert body["finished_at"] is None

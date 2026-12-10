@@ -2,7 +2,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from app.features.jobs.domain import InvalidJobTransition, Job, JobError, JobType
+from app.features.jobs.domain import EventType, InvalidJobTransition, Job, JobError, JobType, ProgressEvent
 from app.features.jobs.state_machine import JobStatus
 
 NOW = datetime(2026, 5, 6, 7, 8, 9, 123456, tzinfo=UTC)
@@ -86,6 +86,79 @@ def test_report_never_lowers_and_clamps() -> None:
     assert (job.stage, job.progress) == ("b", 40)
     job.report("c", 250)
     assert job.progress == 100
+
+
+def test_report_negative_input_does_not_go_below_zero() -> None:
+    job = _job()
+    job.report("a", -5)
+    assert (job.stage, job.progress) == ("a", 0)
+    job.report("b", 30)
+    job.report("c", -5)
+    assert job.progress == 30
+
+
+def test_from_job_queued_and_running_are_progress_events() -> None:
+    job = _job()
+    queued = ProgressEvent.from_job(job)
+    assert (queued.type, queued.status, queued.seq, queued.message) == (
+        EventType.PROGRESS,
+        JobStatus.QUEUED,
+        0,
+        None,
+    )
+    assert not queued.is_terminal
+    job.transition_to(JobStatus.RUNNING, now=NOW)
+    job.report("ink", 5)
+    running = ProgressEvent.from_job(job, message="Ink", seq=4)
+    assert (running.type, running.stage, running.progress, running.message, running.seq) == (
+        EventType.PROGRESS,
+        "ink",
+        5,
+        "Ink",
+        4,
+    )
+    assert not running.is_terminal
+
+
+def test_from_job_succeeded_is_completed() -> None:
+    job = _job()
+    job.transition_to(JobStatus.RUNNING, now=NOW)
+    job.succeed({"files": {}}, now=LATER)
+    ev = ProgressEvent.from_job(job)
+    assert (ev.type, ev.status, ev.stage, ev.progress, ev.message) == (
+        EventType.COMPLETED,
+        JobStatus.SUCCEEDED,
+        "done",
+        100,
+        None,
+    )
+    assert ev.is_terminal
+
+
+def test_from_job_failed_uses_error_detail_unless_message_given() -> None:
+    job = _job()
+    job.transition_to(JobStatus.RUNNING, now=NOW)
+    job.report("curves", 60)
+    job.fail(JobError("vectorize_failed", "nope"), now=LATER)
+    ev = ProgressEvent.from_job(job)
+    assert (ev.type, ev.status, ev.stage, ev.progress, ev.message) == (
+        EventType.FAILED,
+        JobStatus.FAILED,
+        "curves",
+        60,
+        "nope",
+    )
+    assert ev.is_terminal
+    assert ProgressEvent.from_job(job, message="custom").message == "custom"
+
+
+def test_from_job_canceled() -> None:
+    job = _job()
+    job.transition_to(JobStatus.RUNNING, now=NOW)
+    job.transition_to(JobStatus.CANCELED, now=LATER)
+    ev = ProgressEvent.from_job(job)
+    assert (ev.type, ev.status, ev.message) == (EventType.CANCELED, JobStatus.CANCELED, None)
+    assert ev.is_terminal
 
 
 def test_succeed() -> None:

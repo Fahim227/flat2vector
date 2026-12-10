@@ -1,8 +1,7 @@
 """Runs the real sketch2vector_v3.py through a real Celery worker, Postgres and Redis."""
 
 import asyncio
-import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from io import BytesIO
@@ -13,13 +12,15 @@ from alembic import command
 from alembic.config import Config
 from celery.contrib.testing.worker import start_worker
 from PIL import Image, ImageDraw
+from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import create_async_engine
-from testcontainers.community.postgres import PostgresContainer
-from testcontainers.community.redis import RedisContainer
 
 from app.container import UploadSourceResolver
 from app.features.jobs.adapters.celery_queue import CeleryJobQueue
+from app.features.jobs.adapters.redis_progress_bus import RedisProgressBus
 from app.features.jobs.adapters.sql_repository import SqlJobsUnitOfWork
+from app.features.jobs.domain import ProgressEvent
+from app.features.jobs.service import JobEventsService, JobQueryService
 from app.features.jobs.state_machine import JobStatus
 from app.features.uploads.adapters.sql_repository import SqlUploadsUnitOfWork
 from app.features.uploads.domain import DeclaredKind, ImageKind, Upload
@@ -35,18 +36,6 @@ from tests.conftest import TEST_IP_SECRET
 pytestmark = pytest.mark.integration
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
-
-
-@pytest.fixture(scope="module")
-def database_url() -> Iterator[str]:
-    with PostgresContainer("postgres:16-alpine", driver="asyncpg") as pg:
-        yield pg.get_connection_url()
-
-
-@pytest.fixture(scope="module")
-def redis_url() -> Iterator[str]:
-    with RedisContainer("redis:7-alpine") as container:
-        yield f"redis://{container.get_container_host_ip()}:{container.get_exposed_port(6379)}/0"
 
 
 def _flat_png() -> bytes:
@@ -104,6 +93,8 @@ async def test_job_runs_through_real_worker_and_script(
         await uow.commit()
 
     celery = create_celery(settings)
+    redis = Redis.from_url(redis_url, socket_connect_timeout=1, socket_timeout=2)
+    bus = RedisProgressBus(redis)
     try:
         service = VectorJobService(
             uow=partial(SqlJobsUnitOfWork, factory),
@@ -113,18 +104,24 @@ async def test_job_runs_through_real_worker_and_script(
             clock=clock,
             ttl=timedelta(hours=24),
         )
-        with start_worker(celery, pool="solo", perform_ping_check=False, queues=[QUEUE_VECTOR]):
-            job = await service.create(CreateVectorJob(upload.id, "h" * 64))
-            deadline = time.monotonic() + 90
-            status = JobStatus.QUEUED
-            while time.monotonic() < deadline:
-                async with SqlJobsUnitOfWork(factory) as uow:
-                    current = await uow.jobs.get(job.id)
-                assert current is not None
-                status = current.status
-                if status.is_terminal:
-                    break
-                await asyncio.sleep(1)
+        events_service = JobEventsService(
+            JobQueryService(partial(SqlJobsUnitOfWork, factory), storage, clock), bus
+        )
+        job = await service.create(CreateVectorJob(upload.id, "h" * 64))  # queued before any worker runs
+        events: list[ProgressEvent] = []
+        async with bus.subscribe(job.id) as sub:
+            with start_worker(celery, pool="solo", perform_ping_check=False, queues=[QUEUE_VECTOR]):
+                async with asyncio.timeout(120):
+                    async for ev in sub.events(1.0):
+                        if ev is None:
+                            continue
+                        events.append(ev)
+                        if ev.is_terminal:
+                            break
+        async with SqlJobsUnitOfWork(factory) as uow:
+            current = await uow.jobs.get(job.id)
+        assert current is not None
+        status = current.status
         assert status is JobStatus.SUCCEEDED, current.error
         assert (current.stage, current.progress, current.attempts) == ("done", 100, 1)
         assert current.result is not None
@@ -132,6 +129,25 @@ async def test_job_runs_through_real_worker_and_script(
         assert key == f"results/{job.id}/vector.svg"
         assert (await storage.get(key)).startswith(b"<?xml")
         assert current.result["accuracy"] is None
+
+        assert [(e.type.value, e.status.value, e.stage, e.progress, e.message) for e in events] == [
+            ("progress", "running", "preparing", 0, "Preparing"),
+            ("progress", "running", "ink", 5, "Ink"),
+            ("progress", "running", "centre_lines", 15, "Centre lines"),
+            ("progress", "running", "stitching", 35, "Weights, stitching, details"),
+            ("progress", "running", "curves", 60, "Curves"),
+            ("progress", "running", "writing", 85, "Writing SVG"),
+            ("progress", "running", "done", 100, "Done"),
+            ("completed", "succeeded", "done", 100, None),
+        ]
+        seqs = [e.seq for e in events]
+        assert seqs == sorted(set(seqs))
+        assert await bus.last(job.id) == events[-1]
+
+        replay = await events_service.open(job.id, None)
+        replayed = [ev async for ev in replay]
+        assert replayed == [events[-1]]
     finally:
+        await redis.aclose()
         celery.close()
         await engine.dispose()

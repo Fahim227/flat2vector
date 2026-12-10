@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -5,6 +6,16 @@ from app.shared.errors import DomainError
 
 SVG_CONTENT_TYPE = "image/svg+xml"
 VECTORIZE_TIMEOUT_S = 140.0
+
+VECTOR_STAGE_MESSAGES: Mapping[str, str] = {
+    "preparing": "Preparing",
+    "ink": "Ink",
+    "centre_lines": "Centre lines",
+    "stitching": "Weights, stitching, details",
+    "curves": "Curves",
+    "writing": "Writing SVG",
+    "done": "Done",
+}
 
 
 class ExportFormat(StrEnum):

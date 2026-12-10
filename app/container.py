@@ -10,8 +10,9 @@ from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.features.jobs.adapters.celery_queue import CeleryJobQueue
+from app.features.jobs.adapters.redis_progress_bus import RedisProgressBus
 from app.features.jobs.adapters.sql_repository import SqlJobsUnitOfWork
-from app.features.jobs.service import JobQueryService
+from app.features.jobs.service import SSE_HEARTBEAT_S, JobEventsService, JobQueryService
 from app.features.meta.adapters.checks import (
     DatabaseCheck,
     LocalStorageCheck,
@@ -169,23 +170,35 @@ def get_job_query_service(request: Request) -> JobQueryService:
     )
 
 
+def get_job_events_service(request: Request) -> JobEventsService:
+    resources: Resources = request.app.state.resources
+    return JobEventsService(
+        queries=get_job_query_service(request),
+        bus=RedisProgressBus(resources.redis),
+        heartbeat_s=SSE_HEARTBEAT_S,
+    )
+
+
 async def run_vector_job(job_id: str) -> None:
     """One worker task. A fresh engine per task: no pooled connection crosses a fork or an event loop."""
     settings = get_settings()
     engine = create_engine(settings, null_pool=True)
     storage, storage_s3 = _build_storage(settings)
+    redis = Redis.from_url(settings.redis_url, socket_connect_timeout=1, socket_timeout=2)
     try:
         session_factory = create_session_factory(engine)
         clock = SystemClock()
         runner = VectorJobRunner(
             uow=partial(SqlJobsUnitOfWork, session_factory),
             clock=clock,
+            bus=RedisProgressBus(redis),
             resolver=UploadSourceResolver(partial(SqlUploadsUnitOfWork, session_factory), clock),
             storage=storage,
             vectorizer=Sketch2VectorCli(settings.vectorizer_script),
         )
         await runner.run(job_id)
     finally:
+        await redis.aclose()
         await engine.dispose()
         if storage_s3 is not None:
             storage_s3.close()

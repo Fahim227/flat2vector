@@ -1,8 +1,15 @@
+import itertools
+import uuid
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 
 import httpx
 import pytest
+import redis
 from fastapi import FastAPI
+from sqlalchemy.engine import make_url
+from testcontainers.community.minio import MinioContainer
+from testcontainers.community.postgres import PostgresContainer
+from testcontainers.community.redis import RedisContainer
 
 from app.container import get_readiness_service
 from app.features.meta.ports import HealthCheck
@@ -11,6 +18,13 @@ from app.main import create_app
 from app.shared.config import Settings, get_settings
 
 TEST_IP_SECRET = "t" * 32
+
+# MinIO build pinned by digest (docker-compose.yml uses the same reference).
+MINIO_IMAGE = (
+    "cgr.dev/chainguard/minio@sha256:f0c756e741c11dc1f85618403c28c39915cd5618ce41437aac80dfdfc4579d6d"
+)
+MINIO_ACCESS_KEY = "minioadmin"
+MINIO_SECRET_KEY = "minioadmin"
 
 ENV_VARS = (
     "DATABASE_URL",
@@ -87,3 +101,69 @@ async def client_for() -> AsyncIterator[Callable[..., httpx.AsyncClient]]:
     yield _client
     for c in clients:
         await c.aclose()
+
+
+# Shared integration containers: started lazily, only when an integration test asks for them.
+# One Postgres, one Redis, one MinIO for the whole session; each module gets a fresh database
+# and its own Redis DB index.
+
+
+@pytest.fixture(scope="session")
+def pg_container() -> Iterator[PostgresContainer]:
+    with PostgresContainer("postgres:16-alpine", driver="asyncpg") as pg:
+        yield pg
+
+
+@pytest.fixture(scope="module")
+def database_url(pg_container: PostgresContainer) -> Iterator[str]:
+    name = f"t_{uuid.uuid4().hex[:12]}"
+    user, admin_db = pg_container.username, pg_container.dbname
+
+    def psql(statement: str) -> None:
+        result = pg_container.exec(
+            ["psql", "-U", user, "-d", admin_db, "-v", "ON_ERROR_STOP=1", "-c", statement]
+        )
+        assert result.exit_code == 0, result.output
+
+    psql(f'CREATE DATABASE "{name}"')
+    try:
+        url = make_url(pg_container.get_connection_url()).set(database=name)
+        yield url.render_as_string(hide_password=False)
+    finally:
+        psql(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+
+
+@pytest.fixture(scope="session")
+def redis_container() -> Iterator[RedisContainer]:
+    with RedisContainer("redis:7-alpine") as container:
+        yield container
+
+
+_redis_db_indexes = itertools.count(0)
+
+
+@pytest.fixture(scope="module")
+def redis_url(redis_container: RedisContainer) -> str:
+    index = next(_redis_db_indexes) % 16
+    host = redis_container.get_container_host_ip()
+    port = redis_container.get_exposed_port(6379)
+    client = redis.Redis(host=host, port=int(port), db=index)
+    try:
+        client.flushdb()
+    finally:
+        client.close()
+    return f"redis://{host}:{port}/{index}"
+
+
+@pytest.fixture(scope="session")
+def minio_container() -> Iterator[MinioContainer]:
+    container = MinioContainer(image=MINIO_IMAGE, access_key=MINIO_ACCESS_KEY, secret_key=MINIO_SECRET_KEY)
+    container.with_env("MINIO_ROOT_USER", MINIO_ACCESS_KEY)
+    container.with_env("MINIO_ROOT_PASSWORD", MINIO_SECRET_KEY)
+    with container:
+        yield container
+
+
+@pytest.fixture(scope="session")
+def minio_endpoint(minio_container: MinioContainer) -> str:
+    return f"http://{minio_container.get_config()['endpoint']}"

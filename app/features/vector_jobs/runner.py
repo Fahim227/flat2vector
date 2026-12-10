@@ -1,12 +1,13 @@
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import PurePosixPath
-from typing import Any
+from typing import Any, ClassVar
 
 from app.features.jobs.domain import Job
-from app.features.jobs.ports import JobsUnitOfWork, ProgressCallback
+from app.features.jobs.ports import JobsUnitOfWork, ProgressBus, ProgressCallback
 from app.features.jobs.runner import JobRunner
 from app.features.vector_jobs.domain import (
     SVG_CONTENT_TYPE,
+    VECTOR_STAGE_MESSAGES,
     ExportFormat,
     SourceUnavailable,
     VectorOptions,
@@ -18,16 +19,23 @@ from app.shared.ports import Clock, ObjectNotFound, ObjectStorage
 
 
 class VectorJobRunner(JobRunner):
+    stage_messages: ClassVar[Mapping[str, str]] = VECTOR_STAGE_MESSAGES
+
     def __init__(
         self,
         *,
         uow: Callable[[], JobsUnitOfWork],
         clock: Clock,
+        bus: ProgressBus,
         resolver: SourceImageResolver,
         storage: ObjectStorage,
         vectorizer: Vectorizer,
+        publish_interval_s: float = 0.25,
+        save_interval_s: float = 1.0,
     ) -> None:
-        super().__init__(uow, clock)
+        super().__init__(
+            uow, clock, bus, publish_interval_s=publish_interval_s, save_interval_s=save_interval_s
+        )
         self._resolver = resolver
         self._storage = storage
         self._vectorizer = vectorizer

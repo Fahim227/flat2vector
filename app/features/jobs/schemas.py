@@ -3,7 +3,7 @@ from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, field_serializer
 
-from app.features.jobs.domain import Job
+from app.features.jobs.domain import Job, ProgressEvent
 from app.features.jobs.state_machine import JobStatus
 
 
@@ -24,6 +24,7 @@ class JobOut(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str
+    events_url: str
     type: Literal["vector", "sketch"]
     status: Literal["queued", "running", "succeeded", "failed", "canceled"]
     stage: str | None
@@ -49,6 +50,7 @@ class JobOut(BaseModel):
             result = JobResultOut(files={fmt: f"/v1/jobs/{job.id}/files/{fmt}" for fmt in files})
         return cls(
             id=job.id,
+            events_url=f"/v1/jobs/{job.id}/events",
             type=job.type.value,
             status=job.status.value,
             stage=job.stage,
@@ -57,4 +59,28 @@ class JobOut(BaseModel):
             finished_at=job.finished_at,
             result=result,
             error=JobErrorOut(code=job.error.code, detail=job.error.detail) if job.error else None,
+        )
+
+
+class ProgressEventOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    seq: int
+    type: Literal["progress", "completed", "failed", "canceled"]
+    status: Literal["queued", "running", "succeeded", "failed", "canceled"]
+    stage: str | None
+    progress: int
+    message: str | None
+    job_url: str
+
+    @classmethod
+    def from_domain(cls, job_id: str, ev: ProgressEvent) -> Self:
+        return cls(
+            seq=ev.seq,
+            type=ev.type.value,
+            status=ev.status.value,
+            stage=ev.stage,
+            progress=ev.progress,
+            message=ev.message,
+            job_url=f"/v1/jobs/{job_id}",
         )

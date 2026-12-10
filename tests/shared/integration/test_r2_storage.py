@@ -5,59 +5,42 @@ from collections.abc import Iterator
 import boto3
 import pytest
 from botocore.config import Config
-from testcontainers.community.minio import MinioContainer
 
 from app.shared.config import Settings
 from app.shared.storage.client import create_s3_client
 from app.shared.storage.r2 import R2Storage
-from tests.conftest import TEST_IP_SECRET
+from tests.conftest import MINIO_ACCESS_KEY, MINIO_SECRET_KEY, TEST_IP_SECRET
 from tests.shared.storage_contract import check_storage_contract
 
 pytestmark = pytest.mark.integration
 
-# MinIO build pinned by digest (docker-compose.yml uses the same reference).
-MINIO_IMAGE = (
-    "cgr.dev/chainguard/minio@sha256:f0c756e741c11dc1f85618403c28c39915cd5618ce41437aac80dfdfc4579d6d"
-)
-ACCESS_KEY = "minioadmin"
-SECRET_KEY = "minioadmin"
 BUCKET = "r2-storage"
 
 
-@pytest.fixture(scope="module")
-def endpoint() -> Iterator[str]:
-    container = MinioContainer(image=MINIO_IMAGE, access_key=ACCESS_KEY, secret_key=SECRET_KEY)
-    container.with_env("MINIO_ROOT_USER", ACCESS_KEY)
-    container.with_env("MINIO_ROOT_PASSWORD", SECRET_KEY)
-    with container:
-        cfg = container.get_config()
-        yield f"http://{cfg['endpoint']}"
-
-
-def _settings(endpoint: str) -> Settings:
+def _settings(minio_endpoint: str) -> Settings:
     return Settings(
         database_url="postgresql+asyncpg://u:p@localhost/db",
         redis_url="redis://localhost:6379/0",
-        r2_endpoint=endpoint,
+        r2_endpoint=minio_endpoint,
         r2_bucket=BUCKET,
-        r2_access_key_id=ACCESS_KEY,
-        r2_secret_access_key=SECRET_KEY,  # type: ignore[arg-type]
+        r2_access_key_id=MINIO_ACCESS_KEY,
+        r2_secret_access_key=MINIO_SECRET_KEY,  # type: ignore[arg-type]
         ip_hash_secret=TEST_IP_SECRET,  # type: ignore[arg-type]
     )
 
 
 @pytest.fixture(scope="module")
-def storage(endpoint: str) -> Iterator[R2Storage]:
+def storage(minio_endpoint: str) -> Iterator[R2Storage]:
     admin = boto3.client(
         "s3",
-        endpoint_url=endpoint,
-        aws_access_key_id=ACCESS_KEY,
-        aws_secret_access_key=SECRET_KEY,
+        endpoint_url=minio_endpoint,
+        aws_access_key_id=MINIO_ACCESS_KEY,
+        aws_secret_access_key=MINIO_SECRET_KEY,
         region_name="us-east-1",
         config=Config(s3={"addressing_style": "path"}),
     )
     admin.create_bucket(Bucket=BUCKET)
-    client = create_s3_client(_settings(endpoint), read_timeout=30, max_attempts=3)
+    client = create_s3_client(_settings(minio_endpoint), read_timeout=30, max_attempts=3)
     yield R2Storage(client, BUCKET)
     client.close()
     admin.close()
@@ -67,7 +50,7 @@ async def test_satisfies_storage_contract(storage: R2Storage) -> None:
     await check_storage_contract(storage, storage)
 
 
-async def test_put_sets_content_type(storage: R2Storage, endpoint: str) -> None:
+async def test_put_sets_content_type(storage: R2Storage, minio_endpoint: str) -> None:
     await storage.put("ct/preview.webp", b"RIFFxxxxWEBP", "image/webp")
     head = storage._client.head_object(Bucket=BUCKET, Key="ct/preview.webp")
     assert head["ContentType"] == "image/webp"
