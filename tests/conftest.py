@@ -59,8 +59,8 @@ def test_settings() -> Settings:
         r2_endpoint="http://localhost:9000",
         r2_bucket="test",
         r2_access_key_id="k",
-        r2_secret_access_key="s",  # type: ignore[arg-type]
-        ip_hash_secret=TEST_IP_SECRET,  # type: ignore[arg-type]
+        r2_secret_access_key="s",
+        ip_hash_secret=TEST_IP_SECRET,
         cors_origins=["http://allowed.test"],
     )
 

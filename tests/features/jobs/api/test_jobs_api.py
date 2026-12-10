@@ -19,7 +19,7 @@ JOB_ID = "job_" + "1".zfill(22)
 KEY = f"results/{JOB_ID}/vector.svg"
 
 
-def _job(status: JobStatus) -> Job:
+def _job(status: JobStatus, legacy: bool = False) -> Job:
     job = Job.new(
         id=JOB_ID,
         type=JobType.VECTOR,
@@ -31,7 +31,14 @@ def _job(status: JobStatus) -> Job:
     )
     job.status = status
     if status is JobStatus.SUCCEEDED:
-        job.result = {"files": {"svg": KEY}, "layers": {"garments": 2}, "accuracy": None}
+        job.result = {
+            "files": {"svg": KEY, "pdf": f"results/{JOB_ID}/vector.pdf"},
+            "garments": 2,
+            "layers": [{"name": "Outer lines", "paths": 2}, {"name": "Seams", "paths": 5}],
+            "accuracy": {"line_f1": 0.999},
+        }
+        if legacy:  # stored by B2/B3
+            job.result = {"files": {"svg": KEY}, "layers": {"garments": 2}, "accuracy": None}
         job.stage, job.progress, job.finished_at = "done", 100, NOW + timedelta(seconds=30)
     if status is JobStatus.FAILED:
         job.error = JobError("vectorize_failed", "The vectoriser failed on this image.")
@@ -40,10 +47,10 @@ def _job(status: JobStatus) -> Job:
 
 
 class Env:
-    def __init__(self, test_settings: Settings, status: JobStatus | None) -> None:
+    def __init__(self, test_settings: Settings, status: JobStatus | None, legacy: bool = False) -> None:
         self.store = JobStore()
         if status is not None:
-            self.store.jobs[JOB_ID] = _job(status)
+            self.store.jobs[JOB_ID] = _job(status, legacy)
         self.clock = FakeClock(NOW)
         self.service = JobQueryService(fake_jobs_uow_factory(self.store), InMemoryStorage(), self.clock)
         self.app: FastAPI = create_app(test_settings)
@@ -51,8 +58,8 @@ class Env:
 
 
 @pytest.fixture
-def make_env(test_settings: Settings) -> Callable[[JobStatus | None], Env]:
-    return lambda status: Env(test_settings, status)
+def make_env(test_settings: Settings) -> Callable[..., Env]:
+    return lambda status, legacy=False: Env(test_settings, status, legacy)
 
 
 async def test_get_queued(make_env: Callable[..., Env], client_for: ClientFor) -> None:
@@ -73,14 +80,49 @@ async def test_get_queued(make_env: Callable[..., Env], client_for: ClientFor) -
     }
 
 
-async def test_get_succeeded_exposes_only_files(make_env: Callable[..., Env], client_for: ClientFor) -> None:
+async def test_get_succeeded_exposes_files_layers_and_accuracy(
+    make_env: Callable[..., Env], client_for: ClientFor
+) -> None:
     async with client_for(make_env(JobStatus.SUCCEEDED).app) as c:
         r = await c.get(f"/v1/jobs/{JOB_ID}")
     body = r.json()
     assert (body["status"], body["stage"], body["progress"]) == ("succeeded", "done", 100)
     assert body["finished_at"] == "2026-01-01T12:00:30Z"
-    assert body["result"] == {"files": {"svg": f"/v1/jobs/{JOB_ID}/files/svg"}}
+    assert body["result"] == {
+        "files": {"svg": f"/v1/jobs/{JOB_ID}/files/svg", "pdf": f"/v1/jobs/{JOB_ID}/files/pdf"},
+        "garments": 2,
+        "layers": [{"name": "Outer lines", "paths": 2}, {"name": "Seams", "paths": 5}],
+        "accuracy": {"line_f1": 0.999},
+    }
     assert body["error"] is None
+
+
+async def test_files_come_back_in_canonical_order(
+    make_env: Callable[..., Env], client_for: ClientFor
+) -> None:
+    env = make_env(JobStatus.SUCCEEDED)
+    env.store.jobs[JOB_ID].result = {  # the order JSONB hands back
+        "files": {"eps": "k", "pdf": "k", "png": "k", "svg": "k", "zip": "k"},
+        "garments": None,
+        "layers": [],
+        "accuracy": None,
+    }
+    async with client_for(env.app) as c:
+        r = await c.get(f"/v1/jobs/{JOB_ID}")
+    assert list(r.json()["result"]["files"]) == ["svg", "pdf", "eps", "png", "zip"]
+
+
+async def test_get_succeeded_legacy_result_renders_nulls(
+    make_env: Callable[..., Env], client_for: ClientFor
+) -> None:
+    async with client_for(make_env(JobStatus.SUCCEEDED, legacy=True).app) as c:
+        r = await c.get(f"/v1/jobs/{JOB_ID}")
+    assert r.json()["result"] == {
+        "files": {"svg": f"/v1/jobs/{JOB_ID}/files/svg"},
+        "garments": None,
+        "layers": None,
+        "accuracy": None,
+    }
 
 
 async def test_get_failed(make_env: Callable[..., Env], client_for: ClientFor) -> None:
@@ -109,6 +151,16 @@ async def test_get_expired_is_404(make_env: Callable[..., Env], client_for: Clie
         assert (await c.get(f"/v1/jobs/{JOB_ID}/files/svg")).status_code == 404
 
 
+async def test_file_redirects_for_pdf(make_env: Callable[..., Env], client_for: ClientFor) -> None:
+    async with client_for(make_env(JobStatus.SUCCEEDED).app) as c:
+        r = await c.get(f"/v1/jobs/{JOB_ID}/files/pdf")
+    assert r.status_code == 302
+    assert (
+        r.headers["Location"]
+        == f"https://signed.test/results/{JOB_ID}/vector.pdf?ttl=900&download={JOB_ID}.pdf"
+    )
+
+
 async def test_file_redirects_to_signed_url(make_env: Callable[..., Env], client_for: ClientFor) -> None:
     async with client_for(make_env(JobStatus.SUCCEEDED).app) as c:
         r = await c.get(f"/v1/jobs/{JOB_ID}/files/svg")
@@ -128,5 +180,5 @@ async def test_file_409_unless_succeeded(
 
 async def test_file_404_for_unknown_format(make_env: Callable[..., Env], client_for: ClientFor) -> None:
     async with client_for(make_env(JobStatus.SUCCEEDED).app) as c:
-        r = await c.get(f"/v1/jobs/{JOB_ID}/files/pdf")
+        r = await c.get(f"/v1/jobs/{JOB_ID}/files/eps")
     assert r.status_code == 404

@@ -7,10 +7,11 @@ import pytest
 from app.features.vector_jobs.adapters.sketch2vector_cli import (
     Sketch2VectorCli,
     build_args,
+    parse_accuracy,
     parse_progress,
     parse_summary,
 )
-from app.features.vector_jobs.domain import VectorizeFailed, VectorizeTimeout, VectorOptions
+from app.features.vector_jobs.domain import ExportFormat, VectorizeFailed, VectorizeTimeout, VectorOptions
 from tests.features.vector_jobs.fake_scripts import write_script
 
 FULL_SUMMARY = [
@@ -33,34 +34,21 @@ def test_build_args_defaults_pass_nothing() -> None:
     assert build_args(VectorOptions()) == []
 
 
-def test_build_args_every_field_in_order() -> None:
-    options = VectorOptions(
-        upscale=2.0,
-        threshold=120,
-        accuracy=0.8,
-        corner=25.5,
-        min_length=3,
-        no_details=True,
-        no_fills=True,
-        no_dashes=True,
-        keep_widths=True,
-    )
-    assert build_args(options) == [
-        "--upscale",
-        "2",
-        "--threshold",
-        "120",
-        "--accuracy",
-        "0.8",
-        "--corner",
-        "25.5",
-        "--min-length",
-        "3",
-        "--no-details",
-        "--no-fills",
-        "--no-dashes",
-        "--keep-widths",
-    ]
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        (VectorOptions(separate_hardware=False), ["--no-details"]),
+        (VectorOptions(detect_stitching=False), ["--no-dashes"]),
+        (VectorOptions(keep_line_weights=True), ["--keep-widths"]),
+        (
+            VectorOptions(separate_hardware=False, detect_stitching=False, keep_line_weights=True),
+            ["--no-details", "--no-dashes", "--keep-widths"],
+        ),
+        (VectorOptions(formats=(ExportFormat.PDF,)), []),
+    ],
+)
+def test_build_args(options: VectorOptions, expected: list[str]) -> None:
+    assert build_args(options) == expected
 
 
 @pytest.mark.parametrize(
@@ -71,7 +59,7 @@ def test_build_args_every_field_in_order() -> None:
         ("[3/6] Weights, stitching, details", ("stitching", 35)),
         ("[4/6] Curves", ("curves", 60)),
         ("[5/6] Writing SVG", ("writing", 85)),
-        ("[6/6] Done -> /x/out.svg", ("done", 100)),
+        ("[6/6] Done -> /x/out.svg", None),
         ("  Outlines: 24", None),
         ("[7/6] odd", None),
         ("", None),
@@ -87,6 +75,16 @@ def test_parse_summary_full_and_partial() -> None:
     assert parse_summary(["nothing here"]) == {}
 
 
+REPORT_LINE = "  Accuracy (within 1.5px): drawing covered 99.9%, vector on-line 100.0%, F1 99.9%"
+
+
+def test_parse_accuracy() -> None:
+    assert parse_accuracy([*FULL_SUMMARY, REPORT_LINE]) == 0.999
+    assert parse_accuracy(["  Accuracy: F1 87.25%"]) == 0.873
+    assert parse_accuracy(FULL_SUMMARY) is None
+    assert parse_accuracy(["  (report/PDF skipped: pip install cairosvg)"]) is None
+
+
 class Recorder:
     def __init__(self) -> None:
         self.calls: list[tuple[str, int]] = []
@@ -99,13 +97,12 @@ async def test_ok_script(tmp_path: Path) -> None:
     script = write_script(tmp_path, "ok")
     rec = Recorder()
     cli = Sketch2VectorCli(script)
-    options = VectorOptions(corner=20, no_fills=True)
-    out = await cli.vectorize(b"imgbytes", "jpg", options, rec)
+    out = await cli.vectorize(b"imgbytes", "jpg", VectorOptions(), rec)
     assert rec.calls[0] == ("ink", 5)
-    assert rec.calls[-1] == ("done", 100)
-    assert [c[1] for c in rec.calls] == [5, 15, 35, 60, 85, 100]
+    assert rec.calls[-1] == ("writing", 85)
+    assert [c[1] for c in rec.calls] == [5, 15, 35, 60, 85]
     assert out.layers == FULL_LAYERS
-    assert out.accuracy is None
+    assert out.accuracy == 0.999
     assert out.svg.startswith("<svg")
 
 
@@ -115,12 +112,14 @@ async def test_argv_is_input_first_then_output_then_flags(tmp_path: Path) -> Non
     script = write_script(tmp_path, "ok")
     marker = tmp_path / "argv_copy.json"
     script.write_text(script.read_text().replace('open("argv.json", "w")', f'open({str(marker)!r}, "w")'))
-    await Sketch2VectorCli(script).vectorize(b"x", "jpg", VectorOptions(corner=20, no_fills=True), Recorder())
+    await Sketch2VectorCli(script).vectorize(
+        b"x", "jpg", VectorOptions(detect_stitching=False, keep_line_weights=True), Recorder()
+    )
     argv = json.loads(marker.read_text())
     assert Path(argv[0]).name == "in.jpg"
     assert argv[1] == "-o"
     assert Path(argv[2]).name == "out.svg"
-    assert argv[3:] == ["--corner", "20", "--no-fills"]
+    assert argv[3:] == ["--no-dashes", "--keep-widths", "--report"]
 
 
 async def test_unreadable_image(tmp_path: Path) -> None:
@@ -145,6 +144,7 @@ async def test_missing_summary_is_not_an_error(tmp_path: Path) -> None:
         b"x", "jpg", VectorOptions(), Recorder()
     )
     assert out.layers == {}
+    assert out.accuracy is None
     assert out.svg.startswith("<svg")
 
 

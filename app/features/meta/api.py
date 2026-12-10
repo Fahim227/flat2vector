@@ -3,8 +3,8 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 
-from app.container import get_readiness_service
-from app.features.meta.schemas import ChecksOut, HealthOut, ReadinessOut, ReadinessProblemOut
+from app.container import get_app_config, get_readiness_service
+from app.features.meta.schemas import ChecksOut, ConfigOut, HealthOut, ReadinessOut, ReadinessProblemOut
 from app.features.meta.service import ReadinessService
 from app.shared.http.problem import problem_response
 
@@ -37,3 +37,8 @@ async def readyz(
         request_id=getattr(request.state, "request_id", None),
         extra={"checks": checks.model_dump()},
     )
+
+
+@router.get("/v1/config", response_model=ConfigOut)
+async def get_config(cfg: Annotated[ConfigOut, Depends(get_app_config)]) -> ConfigOut:
+    return cfg

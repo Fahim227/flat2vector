@@ -11,7 +11,15 @@ from typing import Any, Self
 from app.features.jobs.domain import Job, ProgressEvent
 from app.features.jobs.ports import ProgressCallback, ProgressSubscription
 from app.features.uploads.domain import ImageKind, Upload
-from app.features.vector_jobs.domain import SourceImage, VectorOptions, VectorOutput
+from app.features.vector_jobs.domain import (
+    ExportFormat,
+    ExportInput,
+    SourceImage,
+    UnsupportedFormat,
+    VectorOptions,
+    VectorOutput,
+)
+from app.features.vector_jobs.ports import Exporter
 from app.shared.errors import NotFound
 from app.shared.ports import ObjectNotFound
 
@@ -247,7 +255,7 @@ class FakeVectorizer:
         raises: Exception | None = None,
         on_call: Callable[[], Any] | None = None,
     ) -> None:
-        self.output = output or VectorOutput(svg="<svg/>", layers={"garments": 1}, accuracy=None)
+        self.output = output or VectorOutput(svg="<svg/>", layers={"garments": 1}, accuracy=0.999)
         self.raises = raises
         self.on_call = on_call
         self.calls: list[tuple[bytes, str, VectorOptions]] = []
@@ -258,14 +266,46 @@ class FakeVectorizer:
         self.calls.append((image, extension, options))
         on_progress("ink", 5)
         on_progress("curves", 60)
+        on_progress("writing", 85)
         if self.on_call is not None:
             result = self.on_call()
             if asyncio.iscoroutine(result):
                 await result
         if self.raises is not None:
             raise self.raises
-        on_progress("done", 100)
         return self.output
+
+
+class FakeExporter:
+    def __init__(
+        self,
+        fmt: ExportFormat,
+        content_type: str,
+        payload: bytes | None = None,
+        raises: Exception | None = None,
+    ) -> None:
+        self.format = fmt
+        self.content_type = content_type
+        self.payload = payload if payload is not None else f"{fmt}".encode()
+        self.raises = raises
+        self.calls: list[ExportInput] = []
+
+    def export(self, data: ExportInput) -> bytes:
+        self.calls.append(data)
+        if self.raises is not None:
+            raise self.raises
+        return self.payload
+
+
+class FakeExporterLookup:
+    def __init__(self, exporters: list[FakeExporter]) -> None:
+        self.exporters: dict[ExportFormat, Exporter] = {e.format: e for e in exporters}
+
+    def get(self, fmt: ExportFormat) -> Exporter:
+        try:
+            return self.exporters[fmt]
+        except KeyError:
+            raise UnsupportedFormat(f"No exporter for format '{fmt}'.") from None
 
 
 class FakeCelery:

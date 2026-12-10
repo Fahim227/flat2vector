@@ -21,6 +21,7 @@ from app.features.meta.adapters.checks import (
     WorkerCheck,
 )
 from app.features.meta.ports import HealthCheck
+from app.features.meta.schemas import ConfigOut, VectorOptionDefaultsOut, VectorOptionsConfigOut
 from app.features.meta.service import ReadinessService
 from app.features.meta.tasks import PING_QUEUE, PING_TASK_NAME
 from app.features.uploads.adapters.heuristic_classifier import HeuristicImageClassifier
@@ -28,8 +29,9 @@ from app.features.uploads.adapters.sql_repository import SqlUploadsUnitOfWork
 from app.features.uploads.domain import UPLOAD_ID_RE
 from app.features.uploads.service import UploadService
 from app.features.uploads.validation import default_validators
+from app.features.vector_jobs.adapters.exporters import default_registry
 from app.features.vector_jobs.adapters.sketch2vector_cli import Sketch2VectorCli
-from app.features.vector_jobs.domain import SourceImage
+from app.features.vector_jobs.domain import ALL_FORMATS, SourceImage, VectorOptions
 from app.features.vector_jobs.runner import VectorJobRunner
 from app.features.vector_jobs.service import VectorJobService
 from app.shared.clock import SystemClock
@@ -115,6 +117,16 @@ def get_readiness_service(request: Request) -> ReadinessService:
     return ReadinessService(checks, READINESS_CHECK_TIMEOUT_S)
 
 
+def get_app_config() -> ConfigOut:
+    defaults = VectorOptions().to_params()
+    return ConfigOut(
+        vector_options=VectorOptionsConfigOut(
+            defaults=VectorOptionDefaultsOut(**defaults),
+            formats=[f.value for f in ALL_FORMATS],
+        )
+    )
+
+
 def get_upload_service(request: Request) -> UploadService:
     resources: Resources = request.app.state.resources
     settings: Settings = request.app.state.settings
@@ -195,6 +207,7 @@ async def run_vector_job(job_id: str) -> None:
             resolver=UploadSourceResolver(partial(SqlUploadsUnitOfWork, session_factory), clock),
             storage=storage,
             vectorizer=Sketch2VectorCli(settings.vectorizer_script),
+            exporters=default_registry(),
         )
         await runner.run(job_id)
     finally:

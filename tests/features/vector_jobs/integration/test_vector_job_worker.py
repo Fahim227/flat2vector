@@ -65,7 +65,7 @@ async def test_job_runs_through_real_worker_and_script(
         redis_url=redis_url,
         storage_backend="local",
         local_storage_dir=tmp_path,
-        ip_hash_secret=TEST_IP_SECRET,  # type: ignore[arg-type]
+        ip_hash_secret=TEST_IP_SECRET,
     )
     engine = create_async_engine(database_url)
     factory = create_session_factory(engine)
@@ -125,10 +125,20 @@ async def test_job_runs_through_real_worker_and_script(
         assert status is JobStatus.SUCCEEDED, current.error
         assert (current.stage, current.progress, current.attempts) == ("done", 100, 1)
         assert current.result is not None
-        key = current.result["files"]["svg"]
-        assert key == f"results/{job.id}/vector.svg"
-        assert (await storage.get(key)).startswith(b"<?xml")
-        assert current.result["accuracy"] is None
+        files = current.result["files"]
+        assert set(files) == {"svg", "pdf", "eps", "png", "zip"}  # JSONB does not keep key order
+        magic = {
+            "svg": b"<?xml",
+            "pdf": b"%PDF",
+            "eps": b"%!PS-Adobe",
+            "png": b"\x89PNG\r\n\x1a\n",
+            "zip": b"PK",
+        }
+        for fmt, prefix in magic.items():
+            assert files[fmt] == f"results/{job.id}/vector.{fmt}"
+            assert (await storage.get(files[fmt])).startswith(prefix), fmt
+        assert 0 <= current.result["accuracy"]["line_f1"] <= 1
+        assert isinstance(current.result["layers"], list)
 
         assert [(e.type.value, e.status.value, e.stage, e.progress, e.message) for e in events] == [
             ("progress", "running", "preparing", 0, "Preparing"),
@@ -137,7 +147,7 @@ async def test_job_runs_through_real_worker_and_script(
             ("progress", "running", "stitching", 35, "Weights, stitching, details"),
             ("progress", "running", "curves", 60, "Curves"),
             ("progress", "running", "writing", 85, "Writing SVG"),
-            ("progress", "running", "done", 100, "Done"),
+            ("progress", "running", "exporting", 90, "Exporting files"),
             ("completed", "succeeded", "done", 100, None),
         ]
         seqs = [e.seq for e in events]

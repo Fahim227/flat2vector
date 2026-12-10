@@ -6,7 +6,7 @@ import pytest
 from fastapi import FastAPI
 
 from app.container import get_vector_job_service
-from app.features.vector_jobs.domain import SourceImage
+from app.features.vector_jobs.domain import ExportFormat, SourceImage, VectorOptions
 from app.features.vector_jobs.service import VectorJobService
 from app.main import create_app
 from app.shared.config import Settings
@@ -86,13 +86,65 @@ async def test_unknown_or_malformed_upload_is_404(env: Env, client_for: ClientFo
     [
         {},
         {"source": {"type": "sketch_option", "sketch_option_id": "x"}},
-        {"source": {"type": "upload", "upload_id": UPLOAD_ID}, "options": {}},
     ],
 )
 async def test_invalid_bodies_are_422(env: Env, client_for: ClientFor, payload: dict[str, object]) -> None:
     async with client_for(env.app) as c:
         r = await c.post("/v1/vector-jobs", json=payload)
     assert r.status_code == 422
+
+
+async def test_options_are_validated_and_stored(env: Env, client_for: ClientFor) -> None:
+    options = {
+        "detect_stitching": False,
+        "separate_hardware": True,
+        "keep_line_weights": True,
+        "formats": ["zip", "svg", "pdf"],
+    }
+    async with client_for(env.app) as c:
+        r = await c.post("/v1/vector-jobs", json={**_body(), "options": options})
+    assert r.status_code == 202
+    assert env.store.jobs[r.json()["id"]].params["options"] == options
+
+
+async def test_omitted_options_store_the_defaults(env: Env, client_for: ClientFor) -> None:
+    async with client_for(env.app) as c:
+        r = await c.post("/v1/vector-jobs", json=_body())
+    assert r.status_code == 202
+    assert env.store.jobs[r.json()["id"]].params["options"] == VectorOptions().to_params()
+
+
+async def test_partial_options_fill_in_defaults(env: Env, client_for: ClientFor) -> None:
+    async with client_for(env.app) as c:
+        r = await c.post("/v1/vector-jobs", json={**_body(), "options": {"formats": ["svg"]}})
+    assert r.status_code == 202
+    assert (
+        env.store.jobs[r.json()["id"]].params["options"]
+        == VectorOptions(formats=(ExportFormat.SVG,)).to_params()
+    )
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        None,
+        {"formats": []},
+        {"formats": ["svg", "svg"]},
+        {"formats": ["dxf"]},
+        {"detect_stitching": "yes"},
+        {"separate_hardware": 1},
+        {"keep_line_weights": "true"},
+        {"outer_line_fill": None},
+        {"outer_line_fill": "#FFFFFF"},
+        {"unknown": True},
+    ],
+)
+async def test_invalid_options_are_422(env: Env, client_for: ClientFor, options: object) -> None:
+    async with client_for(env.app) as c:
+        r = await c.post("/v1/vector-jobs", json={**_body(), "options": options})
+    assert r.status_code == 422
+    assert r.json()["code"] == "validation_error"
+    assert env.queue.enqueued == []
 
 
 async def test_non_json_is_422(env: Env, client_for: ClientFor) -> None:

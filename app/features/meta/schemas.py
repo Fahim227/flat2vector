@@ -31,3 +31,25 @@ class ReadinessProblemOut(ProblemOut):
     model_config = ConfigDict(extra="forbid")
 
     checks: ChecksOut
+
+
+class VectorOptionDefaultsOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    detect_stitching: bool
+    separate_hardware: bool
+    keep_line_weights: bool
+    formats: list[str]
+
+
+class VectorOptionsConfigOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    defaults: VectorOptionDefaultsOut
+    formats: list[str]
+
+
+class ConfigOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    vector_options: VectorOptionsConfigOut

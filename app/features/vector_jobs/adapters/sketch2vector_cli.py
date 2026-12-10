@@ -24,7 +24,6 @@ STAGES: dict[int, tuple[str, int]] = {
     3: ("stitching", 35),
     4: ("curves", 60),
     5: ("writing", 85),
-    6: ("done", 100),
 }
 
 _PROGRESS_RE = re.compile(r"^\[(\d)/6\]")
@@ -38,28 +37,17 @@ _SUMMARY_PATTERNS: dict[str, re.Pattern[str]] = {
     "fills": re.compile(r"Fills:\s*(\d+)"),
     "garments": re.compile(r"Garment outer lines:\s*(\d+)"),
 }
+_ACCURACY_RE = re.compile(r"F1 (\d+(?:\.\d+)?)%")
 _STDERR_TAIL_BYTES = 4096
 
 
 def build_args(options: VectorOptions) -> list[str]:
     args: list[str] = []
-    if options.upscale is not None:
-        args += ["--upscale", f"{options.upscale:g}"]
-    if options.threshold is not None:
-        args += ["--threshold", str(options.threshold)]
-    if options.accuracy is not None:
-        args += ["--accuracy", f"{options.accuracy:g}"]
-    if options.corner is not None:
-        args += ["--corner", f"{options.corner:g}"]
-    if options.min_length is not None:
-        args += ["--min-length", f"{options.min_length:g}"]
-    if options.no_details:
+    if not options.separate_hardware:
         args.append("--no-details")
-    if options.no_fills:
-        args.append("--no-fills")
-    if options.no_dashes:
+    if not options.detect_stitching:
         args.append("--no-dashes")
-    if options.keep_widths:
+    if options.keep_line_weights:
         args.append("--keep-widths")
     return args
 
@@ -79,6 +67,16 @@ def parse_summary(lines: Iterable[str]) -> dict[str, int]:
         if match is not None:
             layers[key] = int(match.group(1))
     return layers
+
+
+def parse_accuracy(lines: Iterable[str]) -> float | None:
+    """The last ``F1 <n>%`` in the script's ``--report`` output, as a 0-1 fraction."""
+    value: float | None = None
+    for line in lines:
+        match = _ACCURACY_RE.search(line)
+        if match is not None:
+            value = round(float(match.group(1)) / 100, 3)
+    return value
 
 
 class Sketch2VectorCli:
@@ -107,6 +105,7 @@ class Sketch2VectorCli:
                 "-o",
                 str(out_path),
                 *build_args(options),
+                "--report",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=tmpdir,
@@ -152,7 +151,10 @@ class Sketch2VectorCli:
         layers = parse_summary(stdout_lines)
         if not layers:
             log.warning("vectorizer_summary_missing")
-        return VectorOutput(svg=svg, layers=layers, accuracy=None)
+        accuracy = parse_accuracy(stdout_lines)
+        if accuracy is None:
+            log.warning("vectorizer_accuracy_missing")
+        return VectorOutput(svg=svg, layers=layers, accuracy=accuracy)
 
 
 def _has_output(path: Path) -> bool:

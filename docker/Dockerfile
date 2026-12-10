@@ -11,6 +11,9 @@ COPY alembic.ini ./
 COPY sketch2vector_v3.py ./
 
 FROM python:3.12-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libcairo2 poppler-utils \
+ && rm -rf /var/lib/apt/lists/*
 RUN useradd --system --uid 10001 app
 COPY --from=build --chown=app /srv/app /srv/app
 ENV PATH=/srv/app/.venv/bin:$PATH

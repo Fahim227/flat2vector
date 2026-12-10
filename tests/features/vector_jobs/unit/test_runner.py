@@ -3,15 +3,21 @@ from datetime import UTC, datetime, timedelta
 from app.features.jobs.domain import EventType, Job, JobError, JobType, ProgressEvent
 from app.features.jobs.state_machine import JobStatus
 from app.features.vector_jobs.domain import (
+    ALL_FORMATS,
+    ExportFailed,
+    ExportFormat,
     SourceImage,
     VectorizeFailed,
     VectorizeTimeout,
     VectorOptions,
     VectorOutput,
+    build_result,
 )
 from app.features.vector_jobs.runner import VectorJobRunner
 from tests.fakes import (
     FakeClock,
+    FakeExporter,
+    FakeExporterLookup,
     FakeProgressBus,
     FakeSourceResolver,
     FakeVectorizer,
@@ -24,15 +30,28 @@ NOW = datetime(2026, 5, 6, 7, 8, 9, tzinfo=UTC)
 JOB_ID = "job_" + "1".zfill(22)
 UPLOAD_ID = "upl_" + "1".zfill(22)
 SOURCE_KEY = f"uploads/{UPLOAD_ID}/original.jpg"
-OUTPUT = VectorOutput(svg="<svg>é</svg>", layers={"garments": 2, "zippers": 1}, accuracy=None)
+OUTPUT = VectorOutput(svg="<svg>é</svg>", layers={"garments": 2, "zippers": 1}, accuracy=0.999)
+CONTENT_TYPES = {
+    ExportFormat.SVG: "image/svg+xml",
+    ExportFormat.PDF: "application/pdf",
+    ExportFormat.EPS: "application/postscript",
+    ExportFormat.PNG: "image/png",
+    ExportFormat.ZIP: "application/zip",
+}
 
 
-def _job(status: JobStatus = JobStatus.QUEUED, attempts: int = 0) -> Job:
+def _exporters() -> list[FakeExporter]:
+    return [FakeExporter(fmt, CONTENT_TYPES[fmt]) for fmt in ALL_FORMATS]
+
+
+def _job(
+    status: JobStatus = JobStatus.QUEUED, attempts: int = 0, params: dict[str, object] | None = None
+) -> Job:
     job = Job.new(
         id=JOB_ID,
         type=JobType.VECTOR,
         upload_id=UPLOAD_ID,
-        params={},
+        params=params if params is not None else {},
         client_ip_hash="h",
         now=NOW,
         ttl=timedelta(hours=24),
@@ -50,6 +69,7 @@ class Env:
         *,
         with_source: bool = True,
         with_object: bool = True,
+        exporters: list[FakeExporter] | None = None,
     ) -> None:
         self.store = JobStore()
         if job is not None:
@@ -58,6 +78,7 @@ class Env:
         if with_object:
             self.storage.objects[SOURCE_KEY] = (b"JPEGDATA", "image/jpeg")
         self.vectorizer = vectorizer or FakeVectorizer(OUTPUT)
+        self.exporters = exporters if exporters is not None else _exporters()
         self.clock = FakeClock(NOW)
         self.bus = FakeProgressBus()
         self.runner = VectorJobRunner(
@@ -71,6 +92,7 @@ class Env:
             ),
             storage=self.storage,
             vectorizer=self.vectorizer,
+            exporters=FakeExporterLookup(self.exporters),
         )
 
     @property
@@ -86,7 +108,7 @@ class Env:
         return [(ev.type.value, ev.stage, ev.progress) for ev in self.events]
 
 
-async def test_success() -> None:
+async def test_success_stores_every_format() -> None:
     env = Env(_job())
     await env.runner.run(JOB_ID)
     job = env.job
@@ -94,10 +116,86 @@ async def test_success() -> None:
     assert (job.stage, job.progress, job.attempts) == ("done", 100, 1)
     assert job.started_at == NOW
     assert job.finished_at == NOW
-    key = f"results/{JOB_ID}/vector.svg"
-    assert env.storage.objects[key] == ("<svg>é</svg>".encode(), "image/svg+xml")
-    assert job.result == {"files": {"svg": key}, "layers": {"garments": 2, "zippers": 1}, "accuracy": None}
+    keys = {fmt: f"results/{JOB_ID}/vector.{fmt.value}" for fmt in ALL_FORMATS}
+    for fmt, key in keys.items():
+        assert env.storage.objects[key] == (f"{fmt}".encode(), CONTENT_TYPES[fmt])
+    assert job.result == build_result(keys, OUTPUT)
+    assert job.result == {
+        "files": {fmt.value: key for fmt, key in keys.items()},
+        "garments": 2,
+        "layers": [{"name": "Outer lines", "paths": 2}, {"name": "Zippers", "paths": 1}],
+        "accuracy": {"line_f1": 0.999},
+    }
     assert env.vectorizer.calls == [(b"JPEGDATA", "jpg", VectorOptions())]
+
+
+async def test_vectorizer_gets_the_options_from_params() -> None:
+    options = VectorOptions(detect_stitching=False, keep_line_weights=True, formats=(ExportFormat.SVG,))
+    env = Env(_job(params={"options": options.to_params()}))
+    await env.runner.run(JOB_ID)
+    assert env.vectorizer.calls == [(b"JPEGDATA", "jpg", options)]
+
+
+async def test_params_without_options_use_the_defaults() -> None:
+    env = Env(_job(params={"source": {"type": "upload"}}))
+    await env.runner.run(JOB_ID)
+    assert env.vectorizer.calls[0][2] == VectorOptions()
+    assert set(env.job.result["files"]) == {f.value for f in ALL_FORMATS}  # type: ignore[index]
+
+
+async def test_formats_are_exported_in_canonical_order_and_zip_gets_the_others() -> None:
+    options = VectorOptions(formats=(ExportFormat.ZIP, ExportFormat.SVG))
+    env = Env(_job(params={"options": options.to_params()}))
+    await env.runner.run(JOB_ID)
+    by_format = {e.format: e for e in env.exporters}
+    assert len(by_format[ExportFormat.SVG].calls) == 1
+    assert len(by_format[ExportFormat.ZIP].calls) == 1
+    assert dict(by_format[ExportFormat.ZIP].calls[0].files) == {ExportFormat.SVG: b"svg"}
+    assert list(env.job.result["files"]) == ["svg", "zip"]  # type: ignore[index]
+    stored = [k for k in env.storage.objects if k.startswith("results/")]
+    assert stored == [f"results/{JOB_ID}/vector.svg", f"results/{JOB_ID}/vector.zip"]
+
+
+async def test_export_input_carries_the_summary() -> None:
+    env = Env(_job())
+    await env.runner.run(JOB_ID)
+    svg_call = env.exporters[0].calls[0]
+    assert (svg_call.job_id, svg_call.svg, svg_call.garments, svg_call.accuracy) == (
+        JOB_ID,
+        "<svg>é</svg>",
+        2,
+        0.999,
+    )
+    assert [(layer.name, layer.paths) for layer in svg_call.layers] == [("Outer lines", 2), ("Zippers", 1)]
+
+
+async def test_only_requested_formats_are_exported() -> None:
+    options = VectorOptions(formats=(ExportFormat.PDF,))
+    env = Env(_job(params={"options": options.to_params()}))
+    await env.runner.run(JOB_ID)
+    assert [(e.format, len(e.calls)) for e in env.exporters] == [
+        (fmt, 1 if fmt is ExportFormat.PDF else 0) for fmt in ALL_FORMATS
+    ]
+    assert list(env.job.result["files"]) == ["pdf"]  # type: ignore[index]
+
+
+async def test_export_failure_fails_the_job() -> None:
+    exporters = _exporters()
+    exporters[1] = FakeExporter(
+        ExportFormat.PDF, "application/pdf", raises=ExportFailed("Could not create the PDF file.")
+    )
+    env = Env(_job(), exporters=exporters)
+    await env.runner.run(JOB_ID)
+    assert env.job.status is JobStatus.FAILED
+    assert env.job.error == JobError("export_failed", "Could not create the PDF file.")
+    assert f"results/{JOB_ID}/vector.svg" in env.storage.objects
+
+
+async def test_missing_exporter_is_unsupported_format() -> None:
+    env = Env(_job(), exporters=[e for e in _exporters() if e.format is not ExportFormat.EPS])
+    await env.runner.run(JOB_ID)
+    assert env.job.error is not None
+    assert env.job.error.code == "unsupported_format"
 
 
 async def test_vectorize_failed() -> None:
@@ -106,7 +204,7 @@ async def test_vectorize_failed() -> None:
     assert env.job.status is JobStatus.FAILED
     assert env.job.error == JobError("vectorize_failed", "The vectoriser failed on this image.")
     assert env.job.finished_at == NOW
-    assert f"results/{JOB_ID}/vector.svg" not in env.storage.objects
+    assert not [k for k in env.storage.objects if k.startswith("results/")]
 
 
 async def test_vectorize_timeout() -> None:
@@ -187,11 +285,19 @@ async def test_success_publishes_progress_then_completed() -> None:
         ("progress", "preparing", 0),
         ("progress", "ink", 5),
         ("progress", "curves", 60),
-        ("progress", "done", 100),
+        ("progress", "writing", 85),
+        ("progress", "exporting", 90),
         ("completed", "done", 100),
     ]
-    assert [ev.seq for ev in env.events] == [1, 2, 3, 4, 5]
-    assert [ev.message for ev in env.events] == ["Preparing", "Ink", "Curves", "Done", None]
+    assert [ev.seq for ev in env.events] == [1, 2, 3, 4, 5, 6]
+    assert [ev.message for ev in env.events] == [
+        "Preparing",
+        "Ink",
+        "Curves",
+        "Writing SVG",
+        "Exporting files",
+        None,
+    ]
 
 
 async def test_terminal_event_is_published_after_the_commit() -> None:
@@ -216,7 +322,7 @@ async def test_vectorize_failure_publishes_failed_with_the_message() -> None:
         JobStatus.FAILED,
         "The vectoriser failed on this image.",
     )
-    assert (last.stage, last.progress) == ("curves", 60)
+    assert (last.stage, last.progress) == ("writing", 85)
     assert [ev.type for ev in env.events].count(EventType.FAILED) == 1
 
 

@@ -1,9 +1,10 @@
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 
 from app.features.jobs.domain import Job, JobType
 from app.features.jobs.ports import JobQueue, JobsUnitOfWork
+from app.features.vector_jobs.domain import VectorOptions
 from app.features.vector_jobs.ports import SourceImageResolver
 from app.shared.ports import Clock, IdFactory
 
@@ -12,6 +13,7 @@ from app.shared.ports import Clock, IdFactory
 class CreateVectorJob:
     upload_id: str
     client_ip_hash: str
+    options: VectorOptions = field(default_factory=VectorOptions)
 
 
 class VectorJobService:
@@ -37,7 +39,10 @@ class VectorJobService:
             id=self._ids.new("job"),
             type=JobType.VECTOR,
             upload_id=source.upload_id,
-            params={"source": {"type": "upload", "upload_id": source.upload_id}},
+            params={
+                "source": {"type": "upload", "upload_id": source.upload_id},
+                "options": cmd.options.to_params(),
+            },
             client_ip_hash=cmd.client_ip_hash,
             now=self._clock.now(),
             ttl=self._ttl,

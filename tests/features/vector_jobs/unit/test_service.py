@@ -3,7 +3,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from app.features.jobs.state_machine import JobStatus
-from app.features.vector_jobs.domain import SourceImage
+from app.features.vector_jobs.domain import ExportFormat, SourceImage, VectorOptions
 from app.features.vector_jobs.service import CreateVectorJob, VectorJobService
 from app.shared.errors import NotFound
 from tests.fakes import (
@@ -39,10 +39,26 @@ async def test_happy_path_enqueues_once_after_commit() -> None:
     job = await env.svc.create(CreateVectorJob(UPLOAD_ID, "h" * 64))
     assert job.id == "job_" + "1".zfill(22)
     assert job.status is JobStatus.QUEUED
-    assert job.params == {"source": {"type": "upload", "upload_id": UPLOAD_ID}}
+    assert job.params == {
+        "source": {"type": "upload", "upload_id": UPLOAD_ID},
+        "options": VectorOptions().to_params(),
+    }
     assert job.expires_at == NOW + timedelta(hours=24)
     assert job.id in env.store.jobs
     assert env.queue.enqueued == [(job.id, True)]  # the row was committed before the enqueue
+
+
+async def test_custom_options_are_persisted() -> None:
+    env = Env()
+    options = VectorOptions(detect_stitching=False, formats=(ExportFormat.ZIP, ExportFormat.PDF))
+    job = await env.svc.create(CreateVectorJob(UPLOAD_ID, "h", options))
+    assert job.params["options"] == {
+        "detect_stitching": False,
+        "separate_hardware": True,
+        "keep_line_weights": False,
+        "formats": ["zip", "pdf"],
+    }
+    assert env.store.jobs[job.id].params == job.params
 
 
 async def test_unknown_upload_stores_and_enqueues_nothing() -> None:

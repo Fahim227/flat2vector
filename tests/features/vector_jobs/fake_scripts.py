@@ -26,8 +26,12 @@ print("  Outlines: 24  Seams: 126  Fine lines: 58  Stitch rows: 108  Hardware: 6
 print("  Garment outer lines: 2")
 """
 
+_ACCURACY = """
+print("  Accuracy (within 1.5px): drawing covered 99.9%, vector on-line 100.0%, F1 99.9%")
+"""
+
 _SCRIPTS = {
-    "ok": _OK_BODY.format(summary=_SUMMARY),
+    "ok": _OK_BODY.format(summary=_SUMMARY + _ACCURACY),
     "no_summary": _OK_BODY.format(summary=""),
     "fail_read": 'import sys\nsys.exit("Could not read image: x")\n',
     "crash": "raise RuntimeError('boom')\n",
