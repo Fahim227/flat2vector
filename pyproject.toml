@@ -1,0 +1,72 @@
+[project]
+name = "flat2vector-api"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "alembic>=1.20.1",
+    "asyncpg>=0.32.0",
+    "boto3>=1.44.22",
+    "celery[redis]>=5.7.0",
+    "fastapi>=0.166.0",
+    "gunicorn>=27.0.1",
+    "pillow>=13.0.0",
+    "pydantic-settings>=2.16.4",
+    "python-multipart>=0.0.34",
+    "redis>=8.2.0",
+    "sqlalchemy[asyncio]>=2.1.10",
+    "structlog>=26.1.0",
+    "uvicorn[standard]>=0.56.0",
+]
+
+[dependency-groups]
+dev = [
+    "boto3-stubs[s3]>=1.44.22",
+    "celery-types>=0.26.0",
+    "httpx>=0.29.0",
+    "import-linter>=2.17",
+    "mypy>=2.4.1",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "pytest-cov>=7.1.0",
+    "ruff>=0.17.6",
+    "testcontainers[minio,postgres,redis]>=4.15.0",
+]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+extend-exclude = ["sketch2vector*.py"]   # extra: legacy root script must not be linted/formatted
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "ASYNC", "RUF"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+plugins = ["pydantic.mypy"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"   # extra
+addopts = "--strict-markers"                      # extra
+testpaths = ["tests"]
+markers = ["integration: needs Docker", "golden: vectoriser accuracy", "live: calls paid APIs"]
+
+[tool.coverage.report]                            # extra (lesson: Protocol bodies)
+exclude_also = ['^\s*\.\.\.$', 'if TYPE_CHECKING:']
+
+[tool.importlinter]
+root_package = "app"
+
+[[tool.importlinter.contracts]]
+name = "Features don't import each other (the jobs core is allowed)"
+type = "independence"
+modules = ["app.features.uploads", "app.features.vector_jobs", "app.features.sketch_jobs", "app.features.maintenance"]
+
+[[tool.importlinter.contracts]]
+name = "Shared kernel imports no feature"
+type = "forbidden"
+source_modules = ["app.shared"]
+forbidden_modules = ["app.features"]
