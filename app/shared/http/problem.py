@@ -52,9 +52,10 @@ async def domain_error_handler(request: Request, exc: Exception) -> JSONResponse
     return problem_response(
         status=exc.status,
         code=exc.code,
-        title=exc.title,
+        title=exc.problem_title(),
         detail=exc.message,
         request_id=getattr(request.state, "request_id", None),
+        headers=exc.headers() or None,
     )
 
 

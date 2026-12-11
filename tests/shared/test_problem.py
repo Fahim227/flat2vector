@@ -6,7 +6,7 @@ import httpx
 from fastapi import FastAPI
 
 from app.shared.config import Settings
-from app.shared.errors import DomainError, NotFound
+from app.shared.errors import DomainError, NotFound, RateLimited, ServiceUnavailable
 from app.shared.logging import configure_logging
 
 MakeApp = Callable[..., FastAPI]
@@ -91,3 +91,54 @@ async def test_request_validation_error_maps_to_422_problem(make_app: MakeApp, c
     assert body["errors"][0]["loc"] == ["query", "q"]
     assert "input" not in body["errors"][0]
     assert "not-a-number" not in r.text
+
+
+class HeaderError(DomainError):
+    code = "with_headers"
+    title = "Default title"
+    status = 418
+
+    def problem_title(self) -> str:
+        return "Overridden title"
+
+    def headers(self) -> dict[str, str]:
+        return {"X-Extra": "yes"}
+
+
+async def test_domain_error_headers_and_title_override(make_app: MakeApp, client_for: ClientFor) -> None:
+    app = make_app([])
+
+    @app.get("/_headers")
+    async def _headers() -> None:
+        raise HeaderError("teapot")
+
+    r = await client_for(app).get("/_headers")
+    assert r.status_code == 418
+    assert r.headers["x-extra"] == "yes"
+    assert r.json()["title"] == "Overridden title"
+
+
+async def test_rate_limited_and_service_unavailable_responses(
+    make_app: MakeApp, client_for: ClientFor
+) -> None:
+    app = make_app([])
+
+    @app.get("/_limited")
+    async def _limited() -> None:
+        raise RateLimited("slow down", retry_after_s=0)
+
+    @app.get("/_down")
+    async def _down() -> None:
+        raise ServiceUnavailable("later")
+
+    client = client_for(app)
+    r = await client.get("/_limited")
+    assert (r.status_code, r.headers["retry-after"]) == (429, "1")
+    assert (r.json()["code"], r.json()["title"]) == ("rate_limited", "Too many requests")
+    r = await client.get("/_down")
+    assert (r.status_code, r.json()["code"], r.json()["title"]) == (
+        503,
+        "service_unavailable",
+        "Service unavailable",
+    )
+    assert "retry-after" not in r.headers

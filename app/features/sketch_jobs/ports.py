@@ -1,7 +1,14 @@
+from datetime import date
 from typing import Protocol
 
 from app.features.jobs.ports import JobsUnitOfWork
-from app.features.sketch_jobs.domain import PhotoSource, SketchOption, SketchStyle
+from app.features.sketch_jobs.domain import (
+    AiUsage,
+    BudgetReservation,
+    PhotoSource,
+    SketchOption,
+    SketchStyle,
+)
 
 
 class SketchGenerator(Protocol):
@@ -34,3 +41,27 @@ class PhotoResolver(Protocol):
     async def resolve(self, upload_id: str) -> PhotoSource:
         """Raises NotFound("Upload not found") for a malformed, unknown or expired upload."""
         ...
+
+
+class AiBudget(Protocol):
+    async def reserve(self, job_id: str, images: int) -> BudgetReservation:
+        """Atomically hold images x price on today's (UTC) budget.
+
+        Raises AiBudgetExhausted or AiBudgetUnavailable.
+        """
+        ...
+
+    async def settle(self, reservation: BudgetReservation, *, images: int, calls: int) -> None:
+        """Release the hold, charge min(images, reservation.images) x its unit price, add calls/images.
+
+        Idempotent per job id. Raises AiBudgetUnavailable.
+        """
+        ...
+
+    async def usage(self, day: date) -> AiUsage | None:
+        """Counters for one UTC day; None when nothing was recorded. Raises AiBudgetUnavailable."""
+        ...
+
+
+class AiUsageRepository(Protocol):
+    async def upsert(self, usage: AiUsage) -> None: ...

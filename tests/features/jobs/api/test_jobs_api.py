@@ -11,7 +11,14 @@ from app.features.jobs.service import JobQueryService
 from app.features.jobs.state_machine import JobStatus
 from app.main import create_app
 from app.shared.config import Settings
-from tests.fakes import FakeClock, InMemoryStorage, JobStore, fake_jobs_uow_factory
+from tests.fakes import (
+    FakeClock,
+    FakeRateLimiter,
+    InMemoryStorage,
+    JobStore,
+    fake_jobs_uow_factory,
+    override_limits,
+)
 
 ClientFor = Callable[..., httpx.AsyncClient]
 NOW = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
@@ -65,7 +72,12 @@ def _job(status: JobStatus, legacy: bool = False, sketch: bool = False) -> Job:
 
 class Env:
     def __init__(
-        self, test_settings: Settings, status: JobStatus | None, legacy: bool = False, sketch: bool = False
+        self,
+        test_settings: Settings,
+        status: JobStatus | None,
+        legacy: bool = False,
+        sketch: bool = False,
+        limit: int = 1000,
     ) -> None:
         self.store = JobStore()
         if status is not None:
@@ -74,11 +86,14 @@ class Env:
         self.service = JobQueryService(fake_jobs_uow_factory(self.store), InMemoryStorage(), self.clock)
         self.app: FastAPI = create_app(test_settings)
         self.app.dependency_overrides[get_job_query_service] = lambda: self.service
+        override_limits(self.app, FakeRateLimiter(limit=limit))
 
 
 @pytest.fixture
 def make_env(test_settings: Settings) -> Callable[..., Env]:
-    return lambda status, legacy=False, sketch=False: Env(test_settings, status, legacy, sketch)
+    return lambda status, legacy=False, sketch=False, limit=1000: Env(
+        test_settings, status, legacy, sketch, limit
+    )
 
 
 async def test_get_queued(make_env: Callable[..., Env], client_for: ClientFor) -> None:
@@ -260,3 +275,27 @@ async def test_a_sketch_job_has_no_files(make_env: Callable[..., Env], client_fo
     async with client_for(make_env(JobStatus.SUCCEEDED, sketch=True).app) as c:
         r = await c.get(f"/v1/jobs/{JOB_ID}/files/svg")
     assert r.status_code == 404
+
+
+async def test_get_job_carries_read_rate_limit_headers(
+    make_env: Callable[..., Env], client_for: ClientFor
+) -> None:
+    env = make_env(JobStatus.QUEUED, limit=120)
+    r = await client_for(env.app).get(f"/v1/jobs/{JOB_ID}")
+    assert r.status_code == 200
+    assert r.headers["ratelimit-limit"] == "120"
+    assert r.headers["ratelimit-remaining"] == "119"
+
+
+@pytest.mark.parametrize("suffix", ["", "/files/svg"])
+async def test_second_read_is_429_when_limit_is_one(
+    make_env: Callable[..., Env], client_for: ClientFor, suffix: str
+) -> None:
+    client = client_for(make_env(JobStatus.SUCCEEDED, limit=1).app)
+    await client.get(f"/v1/jobs/{JOB_ID}{suffix}", follow_redirects=False)
+    r = await client.get(f"/v1/jobs/{JOB_ID}{suffix}", follow_redirects=False)
+    assert r.status_code == 429
+    body = r.json()
+    assert body["code"] == "rate_limited"
+    assert body["detail"] == "You can make 1 requests a minute. Try again in 1 min."
+    assert r.headers["retry-after"] == "60"

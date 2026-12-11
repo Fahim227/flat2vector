@@ -2,7 +2,18 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from app.features.jobs.domain import EventType, InvalidJobTransition, Job, JobError, JobType, ProgressEvent
+from app.features.jobs.domain import (
+    IDEMPOTENCY_DIFFERENT_REQUEST,
+    IDEMPOTENCY_EXPIRED,
+    EventType,
+    IdempotencyConflict,
+    InvalidJobTransition,
+    Job,
+    JobError,
+    JobType,
+    ProgressEvent,
+    request_fingerprint,
+)
 from app.features.jobs.state_machine import JobStatus
 
 NOW = datetime(2026, 5, 6, 7, 8, 9, 123456, tzinfo=UTC)
@@ -198,3 +209,57 @@ def test_new_keeps_the_sketch_option_id_and_defaults_to_none() -> None:
         sketch_option_id="opt_" + "1".zfill(22),
     )
     assert job.sketch_option_id == "opt_" + "1".zfill(22)
+
+
+def _keyed(key: str | None, request_hash: str | None) -> Job:
+    return Job.new(
+        id=JOB_ID,
+        type=JobType.VECTOR,
+        upload_id="upl_" + "1".zfill(22),
+        params={},
+        client_ip_hash="h" * 64,
+        now=NOW,
+        ttl=timedelta(hours=24),
+        idempotency_key=key,
+        request_hash=request_hash,
+    )
+
+
+def test_request_fingerprint_ignores_key_order_and_differs_on_values() -> None:
+    a = request_fingerprint({"type": "vector", "options": {"a": 1, "b": [1, 2]}})
+    assert a == request_fingerprint({"options": {"b": [1, 2], "a": 1}, "type": "vector"})
+    assert a != request_fingerprint({"type": "vector", "options": {"a": 2, "b": [1, 2]}})
+    assert a != request_fingerprint({"type": "vector", "options": {"a": 1, "b": [2, 1]}})
+    assert len(a) == 64
+
+
+def test_new_stores_key_and_hash() -> None:
+    job = _keyed("k", "abc")
+    assert (job.idempotency_key, job.request_hash) == ("k", "abc")
+    plain = _job()
+    assert (plain.idempotency_key, plain.request_hash) == (None, None)
+
+
+@pytest.mark.parametrize(("key", "request_hash"), [("k", None), (None, "abc")])
+def test_new_needs_key_and_hash_together(key: str | None, request_hash: str | None) -> None:
+    with pytest.raises(ValueError, match="together"):
+        _keyed(key, request_hash)
+
+
+def test_ensure_replay_of_same_hash_is_fine() -> None:
+    _keyed("k", "abc").ensure_replay_of("abc", now=NOW)
+
+
+def test_ensure_replay_of_other_hash_conflicts() -> None:
+    with pytest.raises(IdempotencyConflict) as exc:
+        _keyed("k", "abc").ensure_replay_of("zzz", now=NOW)
+    assert exc.value.message == IDEMPOTENCY_DIFFERENT_REQUEST
+    assert (exc.value.code, exc.value.status) == ("idempotency_conflict", 409)
+    assert exc.value.problem_title() == "Idempotency key reused"
+
+
+def test_ensure_replay_of_expired_job_conflicts() -> None:
+    job = _keyed("k", "abc")
+    with pytest.raises(IdempotencyConflict) as exc:
+        job.ensure_replay_of("abc", now=job.expires_at)
+    assert exc.value.message == IDEMPOTENCY_EXPIRED

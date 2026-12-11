@@ -7,6 +7,8 @@ from app import container
 from app.shared.logging import request_id
 from app.workers.config import (
     QUEUE_AI,
+    QUEUE_MAINTENANCE,
+    TASK_AI_USAGE_ROLLUP,
     TASK_SKETCH_FINALIZE,
     TASK_SKETCH_RUN,
     TASK_SKETCH_STYLE,
@@ -71,3 +73,8 @@ def generate_sketch_style(self: Any, job_id: str, style: str) -> dict[str, Any]:
 )
 def finalize_sketch_job(results: list[Any], job_id: str) -> None:
     asyncio.run(container.finalize_sketch_job(job_id, results))
+
+
+@shared_task(name=TASK_AI_USAGE_ROLLUP, queue=QUEUE_MAINTENANCE, ignore_result=True)
+def rollup_ai_usage() -> None:
+    asyncio.run(container.rollup_ai_usage())

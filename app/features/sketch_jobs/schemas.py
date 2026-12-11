@@ -38,11 +38,12 @@ class CreateSketchJobIn(BaseModel):
             raise ValueError("styles must not contain duplicates")
         return value
 
-    def to_command(self, ip_hash: str) -> CreateSketchJob:
+    def to_command(self, ip_hash: str, idempotency_key: str | None = None) -> CreateSketchJob:
         return CreateSketchJob(
             upload_id=self.upload_id,
             client_ip_hash=ip_hash,
             params=SketchParams(self.garment_type, tuple(self.styles)),
+            idempotency_key=idempotency_key,
         )
 
 

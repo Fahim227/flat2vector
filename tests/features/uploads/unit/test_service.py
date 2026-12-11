@@ -14,8 +14,16 @@ from app.features.uploads.domain import (
 )
 from app.features.uploads.service import UploadService
 from app.features.uploads.validation import default_validators
-from app.shared.errors import NotFound
-from tests.fakes import FakeClassifier, FakeClock, FakeIds, InMemoryStorage, UploadStore, fake_uow_factory
+from app.shared.errors import NotFound, RateLimited
+from tests.fakes import (
+    FakeClassifier,
+    FakeClock,
+    FakeIds,
+    FakeRateLimiter,
+    InMemoryStorage,
+    UploadStore,
+    fake_uow_factory,
+)
 from tests.features.uploads.images import make_image
 
 NOW = datetime(2026, 5, 6, 7, 8, 9, tzinfo=UTC)
@@ -26,7 +34,10 @@ PNG = make_image("PNG", size=(400, 300))
 
 
 class Env:
-    def __init__(self, classifier: FakeClassifier | None = None, ttl: timedelta = TTL) -> None:
+    def __init__(
+        self, classifier: FakeClassifier | None = None, ttl: timedelta = TTL, limit: int = 1000
+    ) -> None:
+        self.limiter = FakeRateLimiter(limit=limit)
         self.store = UploadStore()
         self.storage = InMemoryStorage()
         self.classifier = classifier or FakeClassifier()
@@ -40,6 +51,7 @@ class Env:
             ids=FakeIds(),
             clock=self.clock,
             ttl=ttl,
+            limiter=self.limiter,
         )
 
 
@@ -170,3 +182,21 @@ async def test_uow_exit_without_commit_discards_adds() -> None:
         await uow.uploads.add(replace(created.upload, id="upl_" + "z" * 22))
     assert store.uploads == {}
     assert store.committed == 0
+
+
+async def test_limiter_is_hit_first_with_uploads_bucket() -> None:
+    env = Env()
+    await env.svc.create(JPEG, "a.jpg", DeclaredKind.FLAT_SKETCH, IP)
+    assert env.limiter.hits == [("uploads", IP)]
+
+
+async def test_denied_upload_stores_nothing_and_runs_no_validators() -> None:
+    env = Env(limit=1)
+    await env.svc.create(JPEG, "a.jpg", DeclaredKind.FLAT_SKETCH, IP)
+    stored = dict(env.storage.objects)
+    with pytest.raises(RateLimited) as exc:
+        await env.svc.create(b"not an image", "b.jpg", DeclaredKind.FLAT_SKETCH, IP)
+    assert exc.value.status == 429
+    assert env.storage.objects == stored
+    assert len(env.store.uploads) == 1
+    assert len(env.classifier.calls) == 1  # only the first upload reached the classifier

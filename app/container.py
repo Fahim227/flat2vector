@@ -4,11 +4,11 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 import structlog
 from celery import Celery
-from fastapi import Request
+from fastapi import Depends, Request
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -34,7 +34,8 @@ from app.features.meta.service import ReadinessService
 from app.features.meta.tasks import PING_QUEUE, PING_TASK_NAME
 from app.features.sketch_jobs.adapters.fake import FakeSketchGenerator
 from app.features.sketch_jobs.adapters.gemini import GeminiSketchGenerator
-from app.features.sketch_jobs.adapters.sql_repository import SqlSketchUnitOfWork
+from app.features.sketch_jobs.adapters.redis_budget import RedisAiBudget
+from app.features.sketch_jobs.adapters.sql_repository import SqlAiUsageRepository, SqlSketchUnitOfWork
 from app.features.sketch_jobs.domain import (
     ALL_GARMENTS,
     ALL_STYLES,
@@ -43,10 +44,11 @@ from app.features.sketch_jobs.domain import (
     SketchParams,
     SketchStyle,
 )
-from app.features.sketch_jobs.ports import SketchGenerator
+from app.features.sketch_jobs.ports import AiBudget, SketchGenerator
 from app.features.sketch_jobs.prompt import PromptBuilder
 from app.features.sketch_jobs.runner import SketchJobRunner
 from app.features.sketch_jobs.service import SketchJobService, SketchOptionQueryService
+from app.features.sketch_jobs.usage import AiUsageRollup
 from app.features.uploads.adapters.heuristic_classifier import HeuristicImageClassifier
 from app.features.uploads.adapters.sql_repository import SqlUploadsUnitOfWork
 from app.features.uploads.domain import UPLOAD_ID_RE, Upload
@@ -67,8 +69,12 @@ from app.shared.clock import SystemClock
 from app.shared.config import Settings, get_settings
 from app.shared.db.session import create_engine, create_session_factory
 from app.shared.errors import NotFound
+from app.shared.http.client_ip import client_ip_hash
+from app.shared.http.rate_limit import RecordingRateLimiter
 from app.shared.ids import RandomIds
-from app.shared.ports import Clock
+from app.shared.limits.policy import Bucket, enforce, limits_from_settings
+from app.shared.limits.redis_limiter import RedisRateLimiter
+from app.shared.ports import Clock, RateLimiter
 from app.shared.storage.client import create_s3_client
 from app.shared.storage.local import LocalStorage
 from app.shared.storage.r2 import R2Storage
@@ -167,7 +173,38 @@ def get_app_config(request: Request) -> ConfigOut:
     )
 
 
-def get_upload_service(request: Request) -> UploadService:
+def get_rate_limiter(request: Request) -> RateLimiter:
+    resources: Resources = request.app.state.resources
+    settings: Settings = request.app.state.settings
+    return RecordingRateLimiter(
+        RedisRateLimiter(resources.redis, limits_from_settings(settings), SystemClock())
+    )
+
+
+async def limit_reads(
+    ip_hash: Annotated[str, Depends(client_ip_hash)],
+    limiter: Annotated[RateLimiter, Depends(get_rate_limiter)],
+) -> None:
+    await enforce(limiter, Bucket.READS, ip_hash)
+
+
+def _make_budget(settings: Settings, redis: Redis) -> RedisAiBudget:
+    return RedisAiBudget(
+        redis,
+        cap_usd=settings.ai_daily_budget_usd,
+        cost_per_image_usd=settings.ai_cost_per_image_usd,
+        clock=SystemClock(),
+    )
+
+
+def get_ai_budget(request: Request) -> AiBudget:
+    resources: Resources = request.app.state.resources
+    return _make_budget(request.app.state.settings, resources.redis)
+
+
+def get_upload_service(
+    request: Request, limiter: Annotated[RateLimiter, Depends(get_rate_limiter)]
+) -> UploadService:
     resources: Resources = request.app.state.resources
     settings: Settings = request.app.state.settings
     return UploadService(
@@ -179,6 +216,7 @@ def get_upload_service(request: Request) -> UploadService:
         ids=RandomIds(),
         clock=SystemClock(),
         ttl=timedelta(hours=settings.file_ttl_hours),
+        limiter=limiter,
     )
 
 
@@ -241,7 +279,9 @@ def _vector_resolver(session_factory: async_sessionmaker[AsyncSession], clock: C
     )
 
 
-def get_vector_job_service(request: Request) -> VectorJobService:
+def get_vector_job_service(
+    request: Request, limiter: Annotated[RateLimiter, Depends(get_rate_limiter)]
+) -> VectorJobService:
     resources: Resources = request.app.state.resources
     settings: Settings = request.app.state.settings
     clock = SystemClock()
@@ -252,10 +292,15 @@ def get_vector_job_service(request: Request) -> VectorJobService:
         ids=RandomIds(),
         clock=clock,
         ttl=timedelta(hours=settings.file_ttl_hours),
+        limiter=limiter,
     )
 
 
-def get_sketch_job_service(request: Request) -> SketchJobService:
+def get_sketch_job_service(
+    request: Request,
+    limiter: Annotated[RateLimiter, Depends(get_rate_limiter)],
+    budget: Annotated[AiBudget, Depends(get_ai_budget)],
+) -> SketchJobService:
     resources: Resources = request.app.state.resources
     settings: Settings = request.app.state.settings
     clock = SystemClock()
@@ -267,6 +312,8 @@ def get_sketch_job_service(request: Request) -> SketchJobService:
         clock=clock,
         ttl=timedelta(hours=settings.file_ttl_hours),
         ai_enabled=settings.ai_enabled,
+        limiter=limiter,
+        budget=budget,
     )
 
 
@@ -358,6 +405,7 @@ def _sketch_runner(
         prompts=PromptBuilder(),
         ids=RandomIds(),
         cost_per_image_usd=cost_per_image_usd,
+        budget=_make_budget(settings, redis),
     )
 
 
@@ -409,3 +457,13 @@ async def finalize_sketch_job(job_id: str, results: list[Any]) -> None:
             await runner.finalize(job_id, results)
     finally:
         await _close_generator(generator)
+
+
+async def rollup_ai_usage() -> list[str]:
+    settings = get_settings()
+    async with _worker_scope(settings) as (session_factory, _storage, redis):
+        rollup = AiUsageRollup(
+            _make_budget(settings, redis), SqlAiUsageRepository(session_factory), SystemClock()
+        )
+        days = await rollup.run()
+    return [d.isoformat() for d in days]

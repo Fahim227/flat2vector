@@ -6,19 +6,23 @@ import pytest
 from fastapi import FastAPI
 
 from app.container import get_sketch_job_service, get_sketch_option_service
-from app.features.jobs.domain import Job, JobType
-from app.features.sketch_jobs.domain import PhotoSource, SketchOption, SketchStyle
+from app.features.jobs.domain import IDEMPOTENCY_DIFFERENT_REQUEST, Job, JobType
+from app.features.sketch_jobs.domain import AiBudgetUnavailable, PhotoSource, SketchOption, SketchStyle
 from app.features.sketch_jobs.service import SketchJobService, SketchOptionQueryService
 from app.main import create_app
 from app.shared.config import Settings
+from app.shared.http.rate_limit import RecordingRateLimiter
 from tests.fakes import (
+    FakeAiBudget,
     FakeClock,
     FakeIds,
     FakeJobQueue,
     FakePhotoResolver,
+    FakeRateLimiter,
     InMemoryStorage,
     JobStore,
     fake_sketch_uow_factory,
+    override_limits,
 )
 
 ClientFor = Callable[..., httpx.AsyncClient]
@@ -41,7 +45,15 @@ OUT_KEYS = {
 
 
 class Env:
-    def __init__(self, test_settings: Settings, ai_enabled: bool = True) -> None:
+    def __init__(
+        self,
+        test_settings: Settings,
+        ai_enabled: bool = True,
+        limit: int = 1000,
+        budget: FakeAiBudget | None = None,
+    ) -> None:
+        self.limiter = FakeRateLimiter(limit=limit)
+        self.budget = budget or FakeAiBudget()
         self.store = JobStore()
         self.queue = FakeJobQueue(self.store)
         self.clock = FakeClock(NOW)
@@ -66,9 +78,12 @@ class Env:
             clock=self.clock,
             ttl=timedelta(hours=24),
             ai_enabled=ai_enabled,
+            limiter=RecordingRateLimiter(self.limiter),
+            budget=self.budget,
         )
         self.options = SketchOptionQueryService(uow, InMemoryStorage(), self.clock)
         self.app: FastAPI = create_app(test_settings)
+        override_limits(self.app, self.limiter, self.budget)
         self.app.dependency_overrides[get_sketch_job_service] = lambda: self.jobs
         self.app.dependency_overrides[get_sketch_option_service] = lambda: self.options
 
@@ -107,6 +122,7 @@ async def test_defaults_are_stored(env: Env, client_for: ClientFor) -> None:
         "garment_type": "auto",
         "styles": ["technical", "clean", "bold"],
         "prompt_version": "technical_flat_v1",
+        "budget": {"day": "2026-12-11", "images": 3, "unit_cost_micros": 39000},
     }
 
 
@@ -195,3 +211,93 @@ async def test_get_option_of_an_expired_job_is_404(env: Env, client_for: ClientF
     async with client_for(env.app) as c:
         r = await c.get(f"/v1/sketch-options/{OPT}")
     assert r.status_code == 404
+
+
+async def test_create_carries_rate_limit_headers(test_settings: Settings, client_for: ClientFor) -> None:
+    env = Env(test_settings, limit=5)
+    r = await client_for(env.app).post("/v1/sketch-jobs", json=_body())
+    assert r.status_code == 202
+    assert r.headers["ratelimit-limit"] == "5"
+    assert r.headers["ratelimit-remaining"] == "4"
+
+
+async def test_429_problem_body_and_headers(test_settings: Settings, client_for: ClientFor) -> None:
+    env = Env(test_settings, limit=1)
+    client = client_for(env.app)
+    await client.post("/v1/sketch-jobs", json=_body())
+    r = await client.post("/v1/sketch-jobs", json=_body())
+    assert r.status_code == 429
+    assert r.headers["retry-after"] == "60"
+    assert r.headers["ratelimit-remaining"] == "0"
+    body = r.json()
+    assert body["code"] == "rate_limited"
+    assert body["title"] == "Too many sketch requests"
+    assert body["detail"] == "You can generate 1 sketch sets a day. Try again in 1 min."
+    assert len(env.store.jobs) == 2  # the seeded job + the first request
+
+
+async def test_budget_exhausted_is_503_with_retry_after(
+    test_settings: Settings, client_for: ClientFor
+) -> None:
+    env = Env(test_settings, budget=FakeAiBudget(cap_images=2))
+    r = await client_for(env.app).post("/v1/sketch-jobs", json=_body())
+    assert r.status_code == 503
+    assert r.headers["content-type"].startswith("application/problem+json")
+    assert r.headers["retry-after"] == "3600"
+    assert r.headers["ratelimit-limit"]  # the sketch bucket hit counted
+    body = r.json()
+    assert body["code"] == "ai_budget_exhausted"
+    assert body["title"] == "AI budget used up"
+    assert body["detail"] == (
+        "Today's AI budget is used up. Try again in 1 h, after 00:00 UTC. "
+        "Converting sketches to vectors still works."
+    )
+    assert env.queue.enqueued == []
+
+
+async def test_budget_unavailable_is_503_service_unavailable(
+    test_settings: Settings, client_for: ClientFor
+) -> None:
+    env = Env(test_settings, budget=FakeAiBudget(fail=AiBudgetUnavailable()))
+    r = await client_for(env.app).post("/v1/sketch-jobs", json=_body())
+    assert r.status_code == 503
+    body = r.json()
+    assert body["code"] == "service_unavailable"
+    assert body["title"] == "Service unavailable"
+    assert body["detail"] == "The AI budget could not be checked. Try again later."
+    assert "retry-after" not in r.headers
+
+
+async def test_idempotency_replay_and_conflict(env: Env, client_for: ClientFor) -> None:
+    client = client_for(env.app)
+    headers = {"Idempotency-Key": "abc"}
+    first = await client.post("/v1/sketch-jobs", json=_body(), headers=headers)
+    second = await client.post("/v1/sketch-jobs", json=_body(), headers=headers)
+    assert second.status_code == 202
+    assert second.json()["id"] == first.json()["id"]
+    assert second.headers["location"] == first.headers["location"]
+    assert "ratelimit-limit" not in second.headers
+    assert len(env.budget.reserved) == 1
+    other = await client.post("/v1/sketch-jobs", json=_body(garment_type="polo"), headers=headers)
+    assert other.status_code == 409
+    assert other.json()["code"] == "idempotency_conflict"
+    assert other.json()["detail"] == IDEMPOTENCY_DIFFERENT_REQUEST
+
+
+@pytest.mark.parametrize("key", ["", "k" * 65, "a b", "é"])
+async def test_bad_idempotency_key_is_422(env: Env, client_for: ClientFor, key: str) -> None:
+    headers = [(b"Idempotency-Key", key.encode("utf-8"))]
+    r = await client_for(env.app).post("/v1/sketch-jobs", json=_body(), headers=headers)
+    assert r.status_code == 422
+    assert r.json()["errors"][0]["loc"] == ["header", "Idempotency-Key"]
+    assert env.limiter.hits == []
+    assert env.budget.reserved == []
+
+
+async def test_option_read_is_rate_limited(test_settings: Settings, client_for: ClientFor) -> None:
+    env = Env(test_settings, limit=1)
+    client = client_for(env.app)
+    assert (await client.get(f"/v1/sketch-options/{OPT}")).status_code == 200
+    r = await client.get(f"/v1/sketch-options/{OPT}")
+    assert r.status_code == 429
+    assert r.json()["detail"] == "You can make 1 requests a minute. Try again in 1 min."

@@ -6,11 +6,22 @@ import pytest
 from fastapi import FastAPI
 
 from app.container import get_vector_job_service
+from app.features.jobs.domain import IDEMPOTENCY_DIFFERENT_REQUEST
 from app.features.vector_jobs.domain import ExportFormat, SourceImage, VectorOptions
 from app.features.vector_jobs.service import VectorJobService
 from app.main import create_app
 from app.shared.config import Settings
-from tests.fakes import FakeClock, FakeIds, FakeJobQueue, FakeSourceResolver, JobStore, fake_jobs_uow_factory
+from app.shared.http.rate_limit import RecordingRateLimiter
+from tests.fakes import (
+    FakeClock,
+    FakeIds,
+    FakeJobQueue,
+    FakeRateLimiter,
+    FakeSourceResolver,
+    JobStore,
+    fake_jobs_uow_factory,
+    override_limits,
+)
 
 ClientFor = Callable[..., httpx.AsyncClient]
 UPLOAD_ID = "upl_" + "1".zfill(22)
@@ -30,7 +41,8 @@ OUT_KEYS = {
 
 
 class Env:
-    def __init__(self, test_settings: Settings) -> None:
+    def __init__(self, test_settings: Settings, limit: int = 1000) -> None:
+        self.limiter = FakeRateLimiter(limit=limit)
         self.store = JobStore()
         self.queue = FakeJobQueue(self.store)
         self.service = VectorJobService(
@@ -45,8 +57,10 @@ class Env:
             ids=FakeIds(),
             clock=FakeClock(datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)),
             ttl=timedelta(hours=24),
+            limiter=RecordingRateLimiter(self.limiter),
         )
         self.app: FastAPI = create_app(test_settings)
+        override_limits(self.app, self.limiter)
         self.app.dependency_overrides[get_vector_job_service] = lambda: self.service
 
 
@@ -180,3 +194,84 @@ async def test_non_json_is_422(env: Env, client_for: ClientFor) -> None:
     async with client_for(env.app) as c:
         r = await c.post("/v1/vector-jobs", content=b"not json", headers={"Content-Type": "application/json"})
     assert r.status_code == 422
+
+
+async def test_create_carries_rate_limit_headers(test_settings: Settings, client_for: ClientFor) -> None:
+    env = Env(test_settings, limit=30)
+    r = await client_for(env.app).post("/v1/vector-jobs", json=_body())
+    assert r.status_code == 202
+    assert r.headers["ratelimit-limit"] == "30"
+    assert r.headers["ratelimit-remaining"] == "29"
+
+
+async def test_429_problem_body_and_headers(test_settings: Settings, client_for: ClientFor) -> None:
+    env = Env(test_settings, limit=1)
+    client = client_for(env.app)
+    await client.post("/v1/vector-jobs", json=_body())
+    r = await client.post("/v1/vector-jobs", json=_body())
+    assert r.status_code == 429
+    assert r.headers["content-type"].startswith("application/problem+json")
+    assert r.headers["retry-after"] == "60"
+    assert r.headers["ratelimit-limit"] == "1"
+    assert r.headers["ratelimit-remaining"] == "0"
+    body = r.json()
+    assert body["code"] == "rate_limited"
+    assert body["title"] == "Too many vector jobs"
+    assert body["status"] == 429
+    assert body["detail"] == "You can start 1 vector jobs an hour. Try again in 1 min."
+    assert len(env.store.jobs) == 1
+
+
+async def test_idempotency_key_replay(env: Env, client_for: ClientFor) -> None:
+    client = client_for(env.app)
+    headers = {"Idempotency-Key": "abc-123"}
+    first = await client.post("/v1/vector-jobs", json=_body(), headers=headers)
+    second = await client.post("/v1/vector-jobs", json=_body(), headers=headers)
+    assert first.status_code == second.status_code == 202
+    assert second.json()["id"] == first.json()["id"]
+    assert second.headers["location"] == first.headers["location"]
+    assert "ratelimit-limit" in first.headers
+    assert "ratelimit-limit" not in second.headers
+    assert len(env.store.jobs) == 1
+    assert env.store.jobs[first.json()["id"]].idempotency_key == "abc-123"
+
+
+async def test_explicit_defaults_replay_the_same_job(env: Env, client_for: ClientFor) -> None:
+    client = client_for(env.app)
+    headers = {"Idempotency-Key": "k"}
+    first = await client.post("/v1/vector-jobs", json=_body(), headers=headers)
+    explicit = {**_body(), "options": {"detect_stitching": True}}
+    second = await client.post("/v1/vector-jobs", json=explicit, headers=headers)
+    assert second.status_code == 202
+    assert second.json()["id"] == first.json()["id"]
+
+
+async def test_idempotency_key_with_other_body_is_409(env: Env, client_for: ClientFor) -> None:
+    client = client_for(env.app)
+    headers = {"Idempotency-Key": "k"}
+    await client.post("/v1/vector-jobs", json=_body(), headers=headers)
+    changed = {**_body(), "options": {"formats": ["svg"]}}
+    r = await client.post("/v1/vector-jobs", json=changed, headers=headers)
+    assert r.status_code == 409
+    body = r.json()
+    assert body["code"] == "idempotency_conflict"
+    assert body["title"] == "Idempotency key reused"
+    assert body["status"] == 409
+    assert body["detail"] == IDEMPOTENCY_DIFFERENT_REQUEST
+    assert body["type"] == "https://flat2vector.app/errors/idempotency_conflict"
+    assert len(env.store.jobs) == 1
+
+
+@pytest.mark.parametrize("key", ["", "k" * 65, "a b", "é"])
+async def test_bad_idempotency_key_is_422(env: Env, client_for: ClientFor, key: str) -> None:
+    headers = [(b"Idempotency-Key", key.encode("utf-8"))]  # bytes: httpx refuses non-ASCII str values
+    r = await client_for(env.app).post("/v1/vector-jobs", json=_body(), headers=headers)
+    assert r.status_code == 422
+    assert r.json()["errors"][0]["loc"] == ["header", "Idempotency-Key"]
+    assert env.store.jobs == {}
+    assert env.limiter.hits == []
+
+
+async def test_64_char_key_is_accepted(env: Env, client_for: ClientFor) -> None:
+    r = await client_for(env.app).post("/v1/vector-jobs", json=_body(), headers={"Idempotency-Key": "k" * 64})
+    assert r.status_code == 202

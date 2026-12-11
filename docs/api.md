@@ -4,7 +4,7 @@ What the API does **today**, as built. `docs/design.md` describes the target des
 
 - **Base URL (local):** `http://localhost:8000`
 - **Interactive docs:** `http://localhost:8000/docs` (Swagger), schema at `/openapi.json`
-- **Last updated:** slice B5 (tag `b5`)
+- **Last updated:** slice B6 (tag `b6`)
 
 | Method | Path | Purpose | Since |
 | --- | --- | --- | --- |
@@ -44,14 +44,30 @@ What the API does **today**, as built. `docs/design.md` describes the target des
 | 400 | `invalid_image` | Empty file, file can't be decoded, wrong dimensions, too many pixels |
 | 404 | `not_found` | Unknown or expired resource |
 | 409 | `invalid_state` | Files requested before the job succeeded |
+| 409 | `idempotency_conflict` | An `Idempotency-Key` was reused with a different request, on the other job endpoint, or after its job expired |
 | 413 | `file_too_large` | File over 20 MB, or request body over 21 MB |
 | 415 | `unsupported_media_type` | File bytes are not JPG or PNG |
-| 422 | `validation_error` | Missing or invalid request field; the body adds `errors: [{loc, msg, type}]` |
+| 422 | `validation_error` | Missing or invalid request field or `Idempotency-Key` header; the body adds `errors: [{loc, msg, type}]` |
+| 429 | `rate_limited` | Too many requests from this IP; carries `Retry-After` |
 | 500 | `internal_error` | Unexpected server error (details only in the logs) |
-| 503 | `service_unavailable` | `/readyz` when a dependency is down |
+| 503 | `service_unavailable` | `/readyz` when a dependency is down; `POST /v1/sketch-jobs` when the AI budget store is unreachable |
+| 503 | `ai_budget_exhausted` | Today's AI budget is used up; carries `Retry-After` (seconds until 00:00 UTC) |
 | 503 | `ai_disabled` | AI sketches are turned off on this server (`AI_ENABLED`) |
 
-**CORS.** Origins from the `CORS_ORIGINS` setting; methods `GET`, `POST`; exposed headers `X-Request-Id`, `Location`, `Retry-After`.
+**CORS.** Origins from the `CORS_ORIGINS` setting; methods `GET`, `POST`; exposed headers `X-Request-Id`, `Location`, `Retry-After`, `RateLimit-Limit`, `RateLimit-Remaining`.
+
+**Rate limits.** Every client IP gets sliding-window limits (the window moves with each request; it is not reset on the hour). The IP is the socket peer; `X-Forwarded-For` is only honoured when the connection comes from a proxy listed in `FORWARDED_ALLOW_IPS`. A request that is refused with `429 rate_limited` carries `Retry-After` (seconds) and is not counted; replays of an `Idempotency-Key` are not counted either.
+
+| Bucket | Routes | Limit | Setting |
+| --- | --- | --- | --- |
+| uploads | `POST /v1/uploads` | 30 per hour | `RATE_LIMIT_UPLOADS_PER_HOUR` |
+| sketch jobs | `POST /v1/sketch-jobs` | 5 per day | `RATE_LIMIT_SKETCH_JOBS_PER_DAY` |
+| vector jobs | `POST /v1/vector-jobs` | 30 per hour | `RATE_LIMIT_VECTOR_JOBS_PER_HOUR` |
+| reads | `GET /v1/jobs/{id}`, `/v1/jobs/{id}/events`, `/v1/jobs/{id}/files/{format}`, `/v1/uploads/{id}`, `/v1/sketch-options/{id}` | 120 per minute (shared) | `RATE_LIMIT_READS_PER_MINUTE` |
+
+`/healthz`, `/readyz` and `/v1/config` are not limited. Every response to a request that was checked against a limit (any status) carries `RateLimit-Limit` (the limit) and `RateLimit-Remaining` (what is left after this request). A `404` after the limit check still counts as a request. If the limit store (Redis) is down the API lets the request through and sends no `RateLimit-*` headers.
+
+**Idempotency.** `POST /v1/sketch-jobs` and `POST /v1/vector-jobs` accept an optional `Idempotency-Key` header: 1 to 64 visible ASCII characters (no spaces; anything else is `422`). Keys are scoped to the client IP and shared by both endpoints. Sending the same key with the same request returns the same job (`202`, same `id` and `Location`, its current state) without creating a job, spending a rate-limit slot or AI budget, or sending `RateLimit-*` headers. The request is compared after validation, so an omitted field equals its explicit default; a different body, a different endpoint, or a different order of `styles` is `409 idempotency_conflict`. A key lives as long as its job (`FILE_TTL_HOURS`, 24 h); after that it is `409` too, until it is reused with a fresh key. `POST /v1/uploads` takes no key.
 
 **Times** are UTC, ISO 8601 with a `Z` suffix (`2026-12-11T11:55:47Z`).
 
@@ -150,7 +166,9 @@ curl -s -F file=@jacket_1.jpeg -F declared_kind=flat_sketch localhost:8000/v1/up
 | `preview_url` | Signed link to the WebP preview, valid 15 minutes |
 | `expires_at` | When the upload and its files are deleted (`FILE_TTL_HOURS`, default 24 h) |
 
-**Errors:** 400 `invalid_image`, 413 `file_too_large`, 415 `unsupported_media_type`, 422 `validation_error` (missing `file`, or `declared_kind` missing / not one of the two values).
+**Rate limit:** 30 uploads per hour per IP (`RateLimit-*` headers on every response; 429 `rate_limited` when used up).
+
+**Errors:** 400 `invalid_image`, 413 `file_too_large`, 415 `unsupported_media_type`, 422 `validation_error` (missing `file`, or `declared_kind` missing / not one of the two values), 429 `rate_limited`.
 
 > **Known limitation (local Docker):** `preview_url` is signed for `minio:9000`, a hostname only reachable inside Docker. A public storage URL setting is still to come.
 
@@ -162,7 +180,7 @@ Returns the same body as the `201` above, with a freshly signed `preview_url`.
 curl -s localhost:8000/v1/uploads/upl_as0OYb1H5mi5Lo3QcmLoDn
 ```
 
-**200** — the upload. **404** `not_found` — unknown id, malformed id, or expired upload.
+**200** — the upload. **404** `not_found` — unknown id, malformed id, or expired upload. **429** `rate_limited` — more than 120 reads a minute.
 
 ---
 
@@ -211,7 +229,11 @@ A vector conversion runs the project's `sketch2vector_v3.py`; a sketch job asks 
 
 Starts drawing flat sketches of the garment in a photo with Google Gemini: one AI image per requested style. It works for any upload, whatever its `declared_kind`.
 
-**Off by default.** The server only accepts it when `AI_ENABLED=true`; otherwise it answers `503 ai_disabled`. There is **no rate limit and no AI budget yet** (they arrive in B6), so each request costs real money once a Gemini key is configured. `GET /v1/config` tells a UI whether it is on.
+**On by default** (`AI_ENABLED`, default `true`); with `AI_ENABLED=false` it answers `503 ai_disabled`. Without a `GEMINI_API_KEY` the worker draws built-in fake sketches; production refuses to start with AI on and no key. `GET /v1/config` tells a UI whether it is on.
+
+**Limits.** 5 requests per day per IP (`RATE_LIMIT_SKETCH_JOBS_PER_DAY`), and a **daily AI budget** (`AI_DAILY_BUDGET_USD`, default 5.00, UTC day) counted in generated images at `AI_COST_PER_IMAGE_USD` (default 0.039 per image; the fake generator is charged the same price so the cap behaves the same in development). A request holds one image per requested style (3 by default) when it is accepted; when the job ends the images actually stored are charged and the rest is released. When the hold does not fit, the answer is `503 ai_budget_exhausted` with `Retry-After` set to the seconds until 00:00 UTC, and no job is created; `POST /v1/vector-jobs` keeps working. If the budget store is unreachable the answer is `503 service_unavailable` (the budget fails closed). `AI_COST_PER_IMAGE_USD=0` turns the budget off in practice.
+
+**Idempotency.** Send `Idempotency-Key` (see Conventions) so a retried request does not start a second set of sketches or spend budget twice.
 
 **Request** — `application/json`
 
@@ -247,7 +269,76 @@ curl -si -X POST localhost:8000/v1/sketch-jobs -H 'Content-Type: application/jso
 }
 ```
 
-**Errors:** 404 `not_found` (unknown, malformed or expired upload), 422 `validation_error`, 503 `ai_disabled`:
+**Errors:** 404 `not_found` (unknown, malformed or expired upload), 409 `idempotency_conflict`, 422 `validation_error`, 429 `rate_limited`, 503 `ai_disabled`, 503 `ai_budget_exhausted`, 503 `service_unavailable`.
+
+The sixth request of the day from one IP (real capture; the first five were `202`):
+
+```
+HTTP/1.1 429 Too Many Requests
+retry-after: 86400
+content-type: application/problem+json
+ratelimit-limit: 5
+ratelimit-remaining: 0
+x-request-id: req_Aq7wJpmRUT6UKlV5rx411o
+```
+
+```json
+{
+  "type": "https://flat2vector.app/errors/rate_limited",
+  "title": "Too many sketch requests",
+  "status": 429,
+  "code": "rate_limited",
+  "detail": "You can generate 5 sketch sets a day. Try again in 24 h.",
+  "request_id": "req_Aq7wJpmRUT6UKlV5rx411o"
+}
+```
+
+A server started with `AI_DAILY_BUDGET_USD=0.1` and a request for the three default styles (3 x 0.039 > 0.1):
+
+```
+HTTP/1.1 503 Service Unavailable
+retry-after: 62631
+content-type: application/problem+json
+ratelimit-limit: 5
+ratelimit-remaining: 4
+x-request-id: req_OycirskitYBAoAEuAoHoBw
+```
+
+```json
+{
+  "type": "https://flat2vector.app/errors/ai_budget_exhausted",
+  "title": "AI budget used up",
+  "status": 503,
+  "code": "ai_budget_exhausted",
+  "detail": "Today's AI budget is used up. Try again in 17 h 24 min, after 00:00 UTC. Converting sketches to vectors still works.",
+  "request_id": "req_OycirskitYBAoAEuAoHoBw"
+}
+```
+
+The same server then accepted two styles (2 x 0.039 = 0.078 held) and refused a single further style (0.078 + 0.039 > 0.1). A successful request carries `RateLimit-Limit: 5` and `RateLimit-Remaining: 3`; repeating it with the same `Idempotency-Key` returns the same job with no `RateLimit-*` headers:
+
+```
+HTTP/1.1 202 Accepted
+location: /v1/jobs/job_0cc2w2BcKbRMq18bZiH7HB
+x-request-id: req_JBD5ksjxGZJcCwH96pzG2R
+```
+
+```json
+{
+  "id": "job_0cc2w2BcKbRMq18bZiH7HB",
+  "events_url": "/v1/jobs/job_0cc2w2BcKbRMq18bZiH7HB/events",
+  "type": "sketch",
+  "status": "queued",
+  "stage": null,
+  "progress": 0,
+  "created_at": "2026-12-11T06:36:08Z",
+  "finished_at": null,
+  "result": null,
+  "error": null
+}
+```
+
+With `AI_ENABLED=false`:
 
 ```json
 {
@@ -284,7 +375,7 @@ curl -s localhost:8000/v1/sketch-options/opt_iapj2Lm2YF7lnHSQmg9d7g
 }
 ```
 
-`image_url` is a signed link valid for 15 minutes (it is shown inline, not as a download). **404** `not_found` — unknown or malformed id, or the sketch job has expired.
+`image_url` is a signed link valid for 15 minutes (it is shown inline, not as a download). **404** `not_found` — unknown or malformed id, or the sketch job has expired. **429** `rate_limited` — counts against the shared `reads` limit (120 a minute).
 
 ---
 
@@ -365,7 +456,42 @@ curl -si -X POST localhost:8000/v1/vector-jobs -H 'Content-Type: application/jso
 }
 ```
 
-**Errors:** 404 `not_found` (unknown or expired upload; or unknown, malformed or expired sketch option, `detail: "Sketch option not found"`), 422 `validation_error` (for example a missing `source` or an invalid option).
+**Limits and idempotency.** 30 vector jobs per hour per IP (`RATE_LIMIT_VECTOR_JOBS_PER_HOUR`); the optional `Idempotency-Key` header works as described under Conventions. Real captures (`pant.jpeg` uploaded as `flat_sketch`): the first request answers `202` with `RateLimit-Limit: 30` and `RateLimit-Remaining: 29`; the same key and body again answers `202` with the same `id` and `Location` and no `RateLimit-*` headers. The same key with `"options":{"formats":["svg"]}` added:
+
+```
+HTTP/1.1 409 Conflict
+content-type: application/problem+json
+x-request-id: req_asXTT9n3Zn4smhrminT19X
+```
+
+```json
+{
+  "type": "https://flat2vector.app/errors/idempotency_conflict",
+  "title": "Idempotency key reused",
+  "status": 409,
+  "code": "idempotency_conflict",
+  "detail": "This Idempotency-Key was already used with a different request. Use a new key.",
+  "request_id": "req_asXTT9n3Zn4smhrminT19X"
+}
+```
+
+A key of 65 characters:
+
+```json
+{
+  "type": "https://flat2vector.app/errors/validation_error",
+  "title": "Validation error",
+  "status": 422,
+  "code": "validation_error",
+  "detail": "The request is not valid.",
+  "request_id": "req_L0u6ZQubilxJe6OUzf3HuS",
+  "errors": [{"loc": ["header", "Idempotency-Key"], "msg": "String should have at most 64 characters", "type": "string_too_long"}]
+}
+```
+
+Five parallel requests with one new key all returned the same job id and left one row in the database.
+
+**Errors:** 404 `not_found` (unknown or expired upload; or unknown, malformed or expired sketch option, `detail: "Sketch option not found"`), 409 `idempotency_conflict`, 422 `validation_error` (for example a missing `source`, an invalid option or a bad `Idempotency-Key`), 429 `rate_limited` (same body shape as above, title "Too many vector jobs").
 
 ## GET /v1/jobs/{job_id}
 
@@ -461,7 +587,7 @@ curl -s localhost:8000/v1/jobs/job_e8zIrDllhjOfXy1EWFIYaz
 | `Zippers` | the `Zippers` group (absent with `separate_hardware: false`) |
 | `Buttons` | the `Buttons` group (absent with `separate_hardware: false`) |
 
-**404** `not_found` — unknown, malformed or expired job id.
+**404** `not_found` — unknown, malformed or expired job id. **429** `rate_limited` — counts against the shared `reads` limit. A real `200` carries `RateLimit-Limit: 120` and `RateLimit-Remaining: 119`.
 
 ### A sketch job
 
@@ -561,6 +687,7 @@ Line accuracy (F1): 99.9%
 ```
 
 **Errors**, checked in this order:
+0. **429** `rate_limited` — the `reads` limit (checked first).
 1. **404** `not_found` — unknown job.
 2. **409** `invalid_state` — the job has not succeeded yet.
 3. **404** `not_found` — the job has no file in that format (it was not requested).
@@ -712,9 +839,9 @@ curl -N -H 'Last-Event-ID: 3' localhost:8000/v1/jobs/job_e8zIrDllhjOfXy1EWFIYaz/
 
 **Redis down.** There is no `503`. The stream sends the job's current state from the database and closes; for a running job the client reconnects and gets another snapshot (this is polling). If Redis fails while you are connected, the stream closes and `EventSource` reconnects with `Last-Event-ID`.
 
-**Response headers:** `Content-Type: text/event-stream; charset=utf-8`, `Cache-Control: no-cache`, `X-Accel-Buffering: no` (so nginx does not buffer), plus `X-Request-Id`. There is no rate limit on this endpoint yet.
+**Response headers:** `Content-Type: text/event-stream; charset=utf-8`, `Cache-Control: no-cache`, `X-Accel-Buffering: no` (so nginx does not buffer), plus `X-Request-Id`, `RateLimit-Limit` and `RateLimit-Remaining`. Opening the stream counts as one read against the shared `reads` limit (120 a minute per IP); over the limit the answer is `429 rate_limited` before anything is streamed.
 
-**404** `not_found` (problem+json, nothing is streamed) — unknown, malformed or expired job id.
+**404** `not_found` (problem+json, nothing is streamed) — unknown, malformed or expired job id. **429** `rate_limited` — see above.
 
 ---
 
@@ -726,7 +853,7 @@ Defaults and allowed values for the vector options and the AI sketch jobs, so a 
 curl -s localhost:8000/v1/config
 ```
 
-**200** (this capture is from a server started with `AI_ENABLED=true`)
+**200** (a real capture from a server with the default `AI_ENABLED=true`; no `RateLimit-*` headers, this route is not limited)
 
 ```json
 {
@@ -776,7 +903,7 @@ curl -s localhost:8000/v1/config
 }
 ```
 
-`sketch_jobs.enabled` is the server's `AI_ENABLED`; when it is `false`, `POST /v1/sketch-jobs` answers `503 ai_disabled`.
+`sketch_jobs.enabled` is the server's `AI_ENABLED` (default `true` since B6); when it is `false`, `POST /v1/sketch-jobs` answers `503 ai_disabled`.
 
 ---
 
@@ -790,3 +917,4 @@ curl -s localhost:8000/v1/config
 | B3 | `GET /v1/jobs/{job_id}/events` (SSE live progress over Redis pub/sub); `events_url` added to the job body. Deviations from `docs/design.md`: stages are the vectoriser's own (`preparing`, `ink`, `centre_lines`, `stitching`, `curves`, `writing`, `done`) rather than the design list; every event carries `seq, type, status, stage, progress, message, job_url`; a job's `stage`/`progress` in the database now follow the live progress |
 | B4 | `options` on `POST /v1/vector-jobs`, formats `pdf`, `eps`, `png`, `zip` on the files endpoint, `GET /v1/config`, `result.garments`, `result.layers`, `result.accuracy`; job error codes `export_failed`, `unsupported_format`. Deviations from `docs/design.md`: `outer_line_fill` is not supported (the script has no switch for it, so sending it is a `422`); `accuracy` is `{line_f1}` read from the script's `--report` (`null` if the report line is missing); `layers` is a list of `{name, paths}` in a fixed order with empty layers left out, and `garments` is a separate field; the `done` / 100 progress event is replaced by `exporting` / 90 (`done` now only comes with `completed`); the ZIP layout is flat plus `README.txt`; PNG is capped at 4096 px on the longest side; `/v1/config` only has the vector options (no limits, garment types or styles yet) |
 | B5 | `POST /v1/sketch-jobs`, `GET /v1/sketch-options/{option_id}`, sketch results on `GET /v1/jobs/{job_id}`, `source.type: "sketch_option"` on `POST /v1/vector-jobs`, `sketch_jobs` block on `GET /v1/config`; job error codes `ai_refused`, `ai_unavailable`, `ai_timeout`, `ai_request_rejected`, `sketch_failed`. **The sketch prompt (`app/features/sketch_jobs/prompts/technical_flat_v1.txt`) is a DRAFT written for this slice, not the project owner's own prompt text; it must be replaced before the sketches are judged.** The examples in this file come from the built-in fake generator because no Gemini key was configured (nothing here was produced by Gemini). Deviations from `docs/design.md`: `POST /v1/sketch-jobs` answers `503 ai_disabled` unless `AI_ENABLED=true` (off by default: there is no rate limit or AI budget until B6); `generating` is the only sketch stage (no `reading_image` / `finalizing`); `failed_styles` is a list of style names, with the per-style reason only in the logs; an AI request rejected by Gemini (bad key or request) is `ai_request_rejected` and is not retried; when every style fails with different reasons the job code is `sketch_failed`; the photo sent to Gemini is downscaled to 2048 px; `/v1/config` gains `sketch_jobs` (`enabled`, styles and garment types) |
+| B6 | Per-IP rate limits (`429 rate_limited` with `Retry-After`; `RateLimit-Limit` / `RateLimit-Remaining` on every limited response), a daily AI budget (`503 ai_budget_exhausted` with `Retry-After`) and the `Idempotency-Key` header on `POST /v1/sketch-jobs` and `POST /v1/vector-jobs` (`409 idempotency_conflict`). Deviations from `docs/design.md` and the build guide: `AI_ENABLED` now defaults to `true` (with no Gemini key the worker keeps drawing fake sketches; production needs a key or `AI_ENABLED=false`); the budget is counted in generated images at `AI_COST_PER_IMAGE_USD` (also with the fake generator), reserved per requested style and settled when the job ends, instead of calls; `Retry-After` is also sent with `ai_budget_exhausted`; the `reads` limit covers every resource `GET` (`/v1/jobs/{id}`, `/events`, `/files/{format}`, `/v1/uploads/{id}`, `/v1/sketch-options/{id}`), not only the job list and events; the rate limiter fails open when Redis is down, the AI budget fails closed (`503 service_unavailable`); a reservation is only released when the job finishes, so a lost worker keeps its hold until the day ends; `ai_usage_daily` is filled hourly by a `beat` service (`maintenance.ai_usage_rollup`); no `RateLimit-Reset` / `RateLimit-Policy` headers. The examples in this file come from the built-in fake generator (no Gemini key was configured) |

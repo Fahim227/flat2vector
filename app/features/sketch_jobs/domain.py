@@ -1,12 +1,14 @@
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from enum import StrEnum
 from typing import Any, ClassVar, Self
 
 from app.features.jobs.domain import JobError
-from app.shared.errors import DomainError
+from app.shared.errors import DomainError, ServiceUnavailable
+from app.shared.limits.policy import format_wait
 
 OPTION_ID_RE = re.compile(r"^opt_[0-9A-Za-z]{22}$")
 PROMPT_VERSION = "technical_flat_v1"
@@ -256,3 +258,87 @@ class SourceUnavailable(DomainError):
     code = "source_not_found"
     title = "Source not available"
     status = 404
+
+
+MICROS_PER_USD = 1_000_000
+
+
+def usd_to_micros(usd: float) -> int:
+    return round(usd * MICROS_PER_USD)
+
+
+@dataclass(frozen=True)
+class BudgetReservation:
+    job_id: str
+    day: date  # UTC day reserved on; settle charges the same day
+    images: int  # >= 1
+    unit_cost_micros: int  # >= 0, price per image when reserved
+
+    @property
+    def amount_micros(self) -> int:
+        return self.images * self.unit_cost_micros
+
+    def to_params(self) -> dict[str, Any]:
+        return {
+            "day": self.day.isoformat(),
+            "images": self.images,
+            "unit_cost_micros": self.unit_cost_micros,
+        }
+
+    @classmethod
+    def from_params(cls, job_id: str, raw: object) -> Self | None:
+        if not isinstance(raw, dict):
+            return None
+        images, cost, day_raw = raw.get("images"), raw.get("unit_cost_micros"), raw.get("day")
+        if not _is_int(images) or not _is_int(cost) or not isinstance(day_raw, str):
+            return None
+        assert isinstance(images, int) and isinstance(cost, int)
+        if images < 1 or cost < 0:
+            return None
+        try:
+            day = date.fromisoformat(day_raw)
+        except ValueError:
+            return None
+        return cls(job_id=job_id, day=day, images=images, unit_cost_micros=cost)
+
+
+@dataclass(frozen=True)
+class AiUsage:
+    day: date
+    calls: int
+    images: int
+    spent_micros: int
+    reserved_micros: int
+
+    @property
+    def estimated_cost_usd(self) -> Decimal:
+        return (Decimal(self.spent_micros) / MICROS_PER_USD).quantize(Decimal("0.0001"))
+
+
+def seconds_until_utc_midnight(now: datetime) -> int:
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("now must be timezone-aware")
+    utc = now.astimezone(UTC)
+    midnight = datetime.combine(utc.date() + timedelta(days=1), datetime.min.time(), tzinfo=UTC)
+    return max(1, int((midnight - utc).total_seconds()))
+
+
+class AiBudgetExhausted(DomainError):
+    code = "ai_budget_exhausted"
+    title = "AI budget used up"
+    status = 503
+
+    def __init__(self, *, retry_after_s: int) -> None:
+        self.retry_after_s = max(1, retry_after_s)
+        super().__init__(
+            f"Today's AI budget is used up. Try again in {format_wait(self.retry_after_s)}, "
+            "after 00:00 UTC. Converting sketches to vectors still works."
+        )
+
+    def headers(self) -> dict[str, str]:
+        return {"Retry-After": str(self.retry_after_s)}
+
+
+class AiBudgetUnavailable(ServiceUnavailable):
+    def __init__(self) -> None:
+        super().__init__("The AI budget could not be checked. Try again later.")

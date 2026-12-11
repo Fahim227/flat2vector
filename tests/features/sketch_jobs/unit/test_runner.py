@@ -3,6 +3,7 @@ from io import BytesIO
 from typing import Any
 
 import pytest
+import structlog
 from PIL import Image
 
 from app.features.jobs.domain import EventType, Job, JobError, JobType, ProgressEvent
@@ -22,6 +23,7 @@ from app.features.sketch_jobs.domain import (
 from app.features.sketch_jobs.prompt import PromptBuilder
 from app.features.sketch_jobs.runner import SketchJobRunner
 from tests.fakes import (
+    FakeAiBudget,
     FakeClock,
     FakeIds,
     FakePhotoResolver,
@@ -72,6 +74,7 @@ class Env:
         with_photo: bool = True,
         with_object: bool = True,
     ) -> None:
+        self.budget = FakeAiBudget()
         self.store = JobStore()
         if job is not None:
             self.store.jobs[job.id] = job
@@ -91,6 +94,7 @@ class Env:
             prompts=self.prompts,
             ids=FakeIds(),
             cost_per_image_usd=0.039,
+            budget=self.budget,
         )
 
     @property
@@ -390,3 +394,84 @@ async def test_full_sequence_events() -> None:
         ("completed", "done", 100),
     ]
     assert [e.seq for e in env.events] == [1, 2, 3, 4, 5]
+
+
+# ---- AI budget settlement ----
+
+RESERVATION = {"day": "2026-12-11", "images": 3, "unit_cost_micros": 39000}
+
+
+def _budgeted(status: JobStatus = JobStatus.RUNNING, *, params: dict[str, Any] | None = None) -> Job:
+    base = params if params is not None else SketchParams().to_params()
+    return _job(status, params={**base, "budget": RESERVATION}, progress=10)
+
+
+async def test_finalize_settles_the_stored_images_and_all_calls() -> None:
+    env = Env(_budgeted(), {B: [AiRefused("no")]})
+    results = await _all_ok(env)
+    await env.runner.finalize(JOB_ID, results)
+    assert env.job.status is JobStatus.SUCCEEDED
+    ((reservation, images, calls),) = env.budget.settled
+    assert (reservation.job_id, reservation.images, reservation.unit_cost_micros) == (JOB_ID, 3, 39000)
+    assert (images, calls) == (2, 3)
+    assert env.budget.settled[0][0].day.isoformat() == "2026-12-11"
+
+
+async def test_finalize_settles_after_the_commit_and_before_the_event() -> None:
+    env = Env(_budgeted())
+    results = await _all_ok(env)
+    seen: list[tuple[JobStatus, int]] = []
+
+    async def spy(*_: Any, **__: Any) -> None:
+        seen.append((env.job.status, len(env.events)))
+
+    env.budget.settle = spy  # type: ignore[method-assign]
+    before = len(env.events)
+    await env.runner.finalize(JOB_ID, results)
+    assert seen == [(JobStatus.SUCCEEDED, before)]
+    assert len(env.events) == before + 1
+
+
+async def test_finalize_all_failed_settles_zero_images() -> None:
+    env = Env(_budgeted(), {s: [AiRefused("no")] for s in (T, C, B)})
+    await env.runner.finalize(JOB_ID, await _all_ok(env))
+    assert env.job.status is JobStatus.FAILED
+    ((_, images, calls),) = env.budget.settled
+    assert (images, calls) == (0, 3)
+
+
+async def test_start_with_corrupt_params_settles_zero_zero() -> None:
+    env = Env(_budgeted(JobStatus.QUEUED, params={"styles": ["sepia"]}))
+    assert await env.runner.start(JOB_ID) is None
+    ((_, images, calls),) = env.budget.settled
+    assert (images, calls) == (0, 0)
+
+
+async def test_finalize_corrupt_params_settles_zero_images() -> None:
+    env = Env(_budgeted(params={"styles": ["sepia"]}))
+    await env.runner.finalize(JOB_ID, [])
+    ((_, images, _calls),) = env.budget.settled
+    assert images == 0
+
+
+async def test_job_without_a_reservation_is_not_settled() -> None:
+    env = await _running()
+    await env.runner.finalize(JOB_ID, await _all_ok(env))
+    assert env.budget.settled == []
+
+
+async def test_settle_failure_does_not_fail_the_job() -> None:
+    env = Env(_budgeted())
+    results = await _all_ok(env)
+    env.budget.fail_settle = RuntimeError("redis down")
+    with structlog.testing.capture_logs() as logs:
+        await env.runner.finalize(JOB_ID, results)
+    assert env.job.status is JobStatus.SUCCEEDED
+    assert env.events[-1].type is EventType.COMPLETED
+    assert "ai_budget_settle_failed" in [e["event"] for e in logs]
+
+
+async def test_terminal_job_is_not_settled() -> None:
+    env = Env(_budgeted(JobStatus.SUCCEEDED))
+    await env.runner.finalize(JOB_ID, [])
+    assert env.budget.settled == []

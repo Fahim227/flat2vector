@@ -13,6 +13,7 @@ from app.features.vector_jobs import api as vector_jobs_api
 from app.shared.config import Settings, get_settings
 from app.shared.http.middleware import BodySizeLimitMiddleware, RequestIdMiddleware
 from app.shared.http.problem import register_exception_handlers
+from app.shared.http.rate_limit import RateLimitHeadersMiddleware
 from app.shared.logging import configure_logging
 
 FEATURE_ROUTERS: list[APIRouter] = [
@@ -37,13 +38,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(title="Flat to Vector API", version="1.0.0", lifespan=lifespan)
     app.state.settings = settings
+    # First added = innermost: it sees the responses built by the exception handlers.
+    app.add_middleware(RateLimitHeadersMiddleware)
     app.add_middleware(BodySizeLimitMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins,
         allow_methods=["GET", "POST"],
         allow_headers=["*"],
-        expose_headers=["X-Request-Id", "Location", "Retry-After"],
+        expose_headers=["X-Request-Id", "Location", "Retry-After", "RateLimit-Limit", "RateLimit-Remaining"],
     )
     # Added after CORS so it is outermost: preflight responses also carry X-Request-Id.
     app.add_middleware(RequestIdMiddleware)

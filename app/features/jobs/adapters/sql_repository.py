@@ -1,23 +1,27 @@
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import ForeignKey, Index, SmallInteger, Text
+from sqlalchemy import ForeignKey, Index, SmallInteger, Text, select
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.types import DateTime
 
 from app.features.jobs.domain import Job, JobError, JobType
+from app.features.jobs.ports import DuplicateIdempotencyKey
 from app.features.jobs.state_machine import JobStatus
 from app.shared.db.base import Base
 from app.shared.db.uow import SqlUnitOfWork
+
+IDEMPOTENCY_INDEX = "ix_jobs_client_ip_hash_idempotency_key"
 
 
 class JobRow(Base):
     __tablename__ = "jobs"
     __table_args__ = (
         Index("ix_jobs_status_created_at", "status", "created_at"),
-        Index("ix_jobs_client_ip_hash_idempotency_key", "client_ip_hash", "idempotency_key", unique=True),
+        Index(IDEMPOTENCY_INDEX, "client_ip_hash", "idempotency_key", unique=True),
     )
 
     id: Mapped[str] = mapped_column(Text, primary_key=True)
@@ -38,6 +42,7 @@ class JobRow(Base):
     error_detail: Mapped[str | None] = mapped_column(Text)
     attempts: Mapped[int] = mapped_column(SmallInteger)
     idempotency_key: Mapped[str | None] = mapped_column(Text)
+    request_hash: Mapped[str | None] = mapped_column(Text)
     client_ip_hash: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -60,6 +65,7 @@ def _to_row(job: Job) -> JobRow:
         error_detail=job.error.detail if job.error else None,
         attempts=job.attempts,
         idempotency_key=job.idempotency_key,
+        request_hash=job.request_hash,
         client_ip_hash=job.client_ip_hash,
         created_at=job.created_at,
         started_at=job.started_at,
@@ -87,6 +93,7 @@ def _to_domain(row: JobRow) -> Job:
         expires_at=row.expires_at,
         sketch_option_id=row.sketch_option_id,
         idempotency_key=row.idempotency_key,
+        request_hash=row.request_hash,
     )
 
 
@@ -104,6 +111,14 @@ class SqlJobRepository:
     async def save(self, job: Job) -> None:
         await self._session.merge(_to_row(job))
 
+    async def find_by_idempotency(self, client_ip_hash: str, key: str) -> Job | None:
+        row = (
+            await self._session.execute(
+                select(JobRow).where(JobRow.client_ip_hash == client_ip_hash, JobRow.idempotency_key == key)
+            )
+        ).scalar_one_or_none()
+        return _to_domain(row) if row is not None else None
+
 
 class SqlJobsUnitOfWork(SqlUnitOfWork):
     jobs: SqlJobRepository
@@ -112,3 +127,19 @@ class SqlJobsUnitOfWork(SqlUnitOfWork):
         await super().__aenter__()
         self.jobs = SqlJobRepository(self.session)
         return self
+
+    async def commit(self) -> None:
+        try:
+            await super().commit()
+        except IntegrityError as exc:
+            if _violates_idempotency_index(exc):
+                raise DuplicateIdempotencyKey from exc
+            raise
+
+
+def _violates_idempotency_index(exc: IntegrityError) -> bool:
+    cause = getattr(exc.orig, "__cause__", None)
+    name = getattr(cause, "constraint_name", None) or getattr(exc.orig, "constraint_name", None)
+    if name is not None:
+        return bool(name == IDEMPOTENCY_INDEX)
+    return IDEMPOTENCY_INDEX in str(exc.orig)

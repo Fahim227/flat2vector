@@ -88,6 +88,13 @@ services:
       redis: { condition: service_healthy }
       migrate: { condition: service_completed_successfully }
 
+  beat:
+    <<: *app
+    command: ["celery", "-A", "app.workers.celery_app:celery_app", "beat", "--loglevel", "INFO", "-s", "/tmp/celerybeat-schedule"]
+    healthcheck: { disable: true }
+    depends_on:
+      redis: { condition: service_healthy }
+
 volumes:
   pg: {}
   minio: {}

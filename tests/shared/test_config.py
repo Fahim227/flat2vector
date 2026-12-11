@@ -24,6 +24,7 @@ def test_loads_all_vars_from_env(env: Callable[..., None]) -> None:
         STORAGE_BACKEND="r2",
         CORS_ORIGINS="https://a.test",
         ENV="production",
+        AI_ENABLED="false",
         LOG_LEVEL="DEBUG",
         **BASE,
     )
@@ -166,7 +167,7 @@ def test_get_settings_is_cached(env: Callable[..., None]) -> None:
 def test_ai_defaults(env: Callable[..., None]) -> None:
     env(DATABASE_URL=DB, REDIS_URL=REDIS, **BASE)
     s = load_settings()
-    assert s.ai_enabled is False
+    assert s.ai_enabled is True
     assert s.gemini_api_key is None
     assert s.gemini_model == "gemini-2.5-flash-image"
     assert s.ai_cost_per_image_usd == 0.039
@@ -198,9 +199,71 @@ def test_production_with_ai_and_a_key_is_fine(env: Callable[..., None]) -> None:
     assert load_settings().ai_enabled is True
 
 
-def test_production_without_ai_needs_no_key(env: Callable[..., None]) -> None:
+def test_production_with_default_ai_needs_a_key(env: Callable[..., None]) -> None:
     env(DATABASE_URL=DB, REDIS_URL=REDIS, ENV="production", **BASE)
-    assert load_settings().gemini_api_key is None
+    with pytest.raises(ConfigError, match="GEMINI_API_KEY"):
+        load_settings()
+
+
+def test_production_with_ai_off_needs_no_key(env: Callable[..., None]) -> None:
+    env(DATABASE_URL=DB, REDIS_URL=REDIS, ENV="production", AI_ENABLED="false", **BASE)
+    s = load_settings()
+    assert s.gemini_api_key is None
+    assert s.ai_enabled is False
+
+
+def test_budget_and_rate_limit_defaults(env: Callable[..., None]) -> None:
+    env(DATABASE_URL=DB, REDIS_URL=REDIS, **BASE)
+    s = load_settings()
+    assert s.ai_daily_budget_usd == 5.0
+    assert (
+        s.rate_limit_uploads_per_hour,
+        s.rate_limit_sketch_jobs_per_day,
+        s.rate_limit_vector_jobs_per_hour,
+        s.rate_limit_reads_per_minute,
+    ) == (30, 5, 30, 120)
+
+
+def test_budget_and_rate_limits_parse_from_env(env: Callable[..., None]) -> None:
+    env(
+        DATABASE_URL=DB,
+        REDIS_URL=REDIS,
+        AI_DAILY_BUDGET_USD="0.1",
+        RATE_LIMIT_UPLOADS_PER_HOUR="1",
+        RATE_LIMIT_SKETCH_JOBS_PER_DAY="2",
+        RATE_LIMIT_VECTOR_JOBS_PER_HOUR="3",
+        RATE_LIMIT_READS_PER_MINUTE="4",
+        **BASE,
+    )
+    s = load_settings()
+    assert s.ai_daily_budget_usd == 0.1
+    assert (
+        s.rate_limit_uploads_per_hour,
+        s.rate_limit_sketch_jobs_per_day,
+        s.rate_limit_vector_jobs_per_hour,
+        s.rate_limit_reads_per_minute,
+    ) == (1, 2, 3, 4)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "RATE_LIMIT_UPLOADS_PER_HOUR",
+        "RATE_LIMIT_SKETCH_JOBS_PER_DAY",
+        "RATE_LIMIT_VECTOR_JOBS_PER_HOUR",
+        "RATE_LIMIT_READS_PER_MINUTE",
+    ],
+)
+def test_zero_rate_limit_is_rejected(env: Callable[..., None], name: str) -> None:
+    env(DATABASE_URL=DB, REDIS_URL=REDIS, **{name: "0"}, **BASE)
+    with pytest.raises(ConfigError, match=name):
+        load_settings()
+
+
+def test_negative_budget_is_rejected(env: Callable[..., None]) -> None:
+    env(DATABASE_URL=DB, REDIS_URL=REDIS, AI_DAILY_BUDGET_USD="-1", **BASE)
+    with pytest.raises(ConfigError, match="AI_DAILY_BUDGET_USD"):
+        load_settings()
 
 
 def test_negative_cost_is_rejected(env: Callable[..., None]) -> None:

@@ -1,11 +1,13 @@
-from datetime import datetime
+from datetime import date, datetime
+from decimal import Decimal
 
-from sqlalchemy import DateTime, ForeignKey, Integer, Text, UniqueConstraint, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import Date, DateTime, ForeignKey, Integer, Numeric, Text, UniqueConstraint, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.features.jobs.adapters.sql_repository import SqlJobsUnitOfWork
-from app.features.sketch_jobs.domain import ALL_STYLES, SketchOption, SketchStyle
+from app.features.sketch_jobs.domain import ALL_STYLES, AiUsage, SketchOption, SketchStyle
 from app.shared.db.base import Base
 
 
@@ -82,3 +84,27 @@ class SqlSketchUnitOfWork(SqlJobsUnitOfWork):
         await super().__aenter__()
         self.options = SqlSketchOptionRepository(self.session)
         return self
+
+
+class AiUsageDailyRow(Base):
+    __tablename__ = "ai_usage_daily"
+
+    day: Mapped[date] = mapped_column(Date, primary_key=True)
+    calls: Mapped[int] = mapped_column(Integer)
+    estimated_cost_usd: Mapped[Decimal] = mapped_column(Numeric(10, 4))
+
+
+class SqlAiUsageRepository:
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._session_factory = session_factory
+
+    async def upsert(self, usage: AiUsage) -> None:
+        values = {"day": usage.day, "calls": usage.calls, "estimated_cost_usd": usage.estimated_cost_usd}
+        stmt = pg_insert(AiUsageDailyRow).values(**values)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["day"],
+            set_={"calls": stmt.excluded.calls, "estimated_cost_usd": stmt.excluded.estimated_cost_usd},
+        )
+        async with self._session_factory() as session:
+            await session.execute(stmt)
+            await session.commit()

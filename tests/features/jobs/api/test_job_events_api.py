@@ -13,7 +13,15 @@ from app.features.jobs.service import JobEventsService, JobQueryService
 from app.features.jobs.state_machine import JobStatus
 from app.main import create_app
 from app.shared.config import Settings
-from tests.fakes import FakeClock, FakeProgressBus, InMemoryStorage, JobStore, fake_jobs_uow_factory
+from tests.fakes import (
+    FakeClock,
+    FakeProgressBus,
+    FakeRateLimiter,
+    InMemoryStorage,
+    JobStore,
+    fake_jobs_uow_factory,
+    override_limits,
+)
 from tests.features.jobs.progress_bus_contract import make_event
 
 ClientFor = Callable[..., httpx.AsyncClient]
@@ -44,7 +52,9 @@ def _completed(seq: int) -> ProgressEvent:
 
 
 class Env:
-    def __init__(self, test_settings: Settings, status: JobStatus, heartbeat_s: float = 15.0) -> None:
+    def __init__(
+        self, test_settings: Settings, status: JobStatus, heartbeat_s: float = 15.0, limit: int = 1000
+    ) -> None:
         self.store = JobStore()
         self.store.jobs[JOB_ID] = _job(status)
         self.bus = FakeProgressBus()
@@ -52,6 +62,7 @@ class Env:
         service = JobEventsService(queries, self.bus, heartbeat_s=heartbeat_s)
         self.app: FastAPI = create_app(test_settings)
         self.app.dependency_overrides[get_job_events_service] = lambda: service
+        override_limits(self.app, FakeRateLimiter(limit=limit))
 
 
 def _frames(text: str) -> list[str]:
@@ -182,3 +193,17 @@ async def test_cors_header_is_present(test_settings: Settings, client_for: Clien
     async with client_for(env.app) as c:
         r = await c.get(URL, headers={"Origin": "http://allowed.test"})
     assert r.headers["access-control-allow-origin"] == "http://allowed.test"
+
+
+async def test_events_second_read_is_429_when_limit_is_one(
+    test_settings: Settings, client_for: ClientFor
+) -> None:
+    env = Env(test_settings, JobStatus.SUCCEEDED, limit=1)
+    env.bus.seed_last(JOB_ID, _completed(3))
+    client = client_for(env.app)
+    first = await client.get(URL)
+    assert first.status_code == 200
+    assert first.headers["ratelimit-limit"] == "1"
+    r = await client.get(URL)
+    assert r.status_code == 429
+    assert r.json()["detail"] == "You can make 1 requests a minute. Try again in 1 min."

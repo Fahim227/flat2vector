@@ -45,9 +45,18 @@ class Settings(BaseSettings):
         None, description="Google Gemini API key; empty = built-in fake sketches"
     )
     gemini_model: str = Field("gemini-2.5-flash-image", description="Gemini model for sketch images")
-    ai_enabled: bool = Field(False, description="Accept POST /v1/sketch-jobs (off until the B6 limits)")
+    ai_enabled: bool = Field(True, description="Accept POST /v1/sketch-jobs")
     ai_cost_per_image_usd: float = Field(
-        0.039, ge=0, description="Estimated cost of one generated image, for usage logs"
+        0.039,
+        ge=0,
+        description="Estimated cost of one generated image, for usage logs and the daily AI budget",
+    )
+    ai_daily_budget_usd: float = Field(5.0, ge=0, description="Daily cap on estimated AI spend (UTC day)")
+    rate_limit_uploads_per_hour: int = Field(30, ge=1, description="Uploads per client IP per hour")
+    rate_limit_sketch_jobs_per_day: int = Field(5, ge=1, description="Sketch jobs per client IP per day")
+    rate_limit_vector_jobs_per_hour: int = Field(30, ge=1, description="Vector jobs per client IP per hour")
+    rate_limit_reads_per_minute: int = Field(
+        120, ge=1, description="Job/upload/option reads per client IP per minute"
     )
 
     @field_validator("database_url")

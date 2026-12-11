@@ -26,6 +26,7 @@ from app.features.jobs.domain import ProgressEvent
 from app.features.jobs.schemas import JobOut
 from app.features.jobs.state_machine import JobStatus
 from app.features.sketch_jobs import tasks
+from app.features.sketch_jobs.adapters.redis_budget import RedisAiBudget
 from app.features.sketch_jobs.adapters.sql_repository import SqlSketchUnitOfWork
 from app.features.sketch_jobs.domain import AiRefused, AiUnavailable, SketchParams, SketchStyle
 from app.features.sketch_jobs.service import CreateSketchJob, SketchJobService
@@ -38,7 +39,7 @@ from app.shared.ids import RandomIds
 from app.shared.storage.local import LocalStorage
 from app.workers.config import QUEUE_AI, create_celery
 from tests.conftest import TEST_IP_SECRET
-from tests.fakes import ScriptedSketchGenerator
+from tests.fakes import FakeRateLimiter, ScriptedSketchGenerator
 
 pytestmark = pytest.mark.integration
 
@@ -109,6 +110,7 @@ async def test_sketch_chord_runs_through_a_real_worker(
     celery = create_celery(settings)
     redis = Redis.from_url(redis_url, socket_connect_timeout=1, socket_timeout=2)
     bus = RedisProgressBus(redis)
+    budget = RedisAiBudget(redis, cap_usd=5.0, cost_per_image_usd=0.039, clock=clock)
     try:
         service = SketchJobService(
             uow=partial(SqlSketchUnitOfWork, factory),
@@ -118,6 +120,8 @@ async def test_sketch_chord_runs_through_a_real_worker(
             clock=clock,
             ttl=timedelta(hours=24),
             ai_enabled=True,
+            limiter=FakeRateLimiter(),
+            budget=budget,
         )
         job = await service.create(CreateSketchJob(upload.id, "h" * 64, SketchParams()))
         events: list[ProgressEvent] = []
@@ -142,6 +146,10 @@ async def test_sketch_chord_runs_through_a_real_worker(
         assert current.result is not None
         assert current.result["failed_styles"] == ["bold"]
         assert current.result["usage"] == {"calls": 4, "images": 2, "estimated_cost_usd": 0.078}
+        usage = await budget.usage(datetime.now(UTC).date())
+        assert usage is not None
+        assert (usage.images, usage.spent_micros, usage.reserved_micros) == (2, 78000, 0)
+        assert usage.calls == 4
 
         shape = [(e.type.value, e.stage, e.progress) for e in events]
         assert shape[0] == ("progress", "generating", 10)

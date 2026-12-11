@@ -58,10 +58,15 @@ class CreateVectorJobIn(BaseModel):
     source: Annotated[UploadSourceIn | SketchOptionSourceIn, Field(discriminator="type")]
     options: VectorOptionsIn = Field(default_factory=VectorOptionsIn)
 
-    def to_command(self, ip_hash: str) -> CreateVectorJob:
+    def to_command(self, ip_hash: str, idempotency_key: str | None = None) -> CreateVectorJob:
         source = (
             SourceRef.upload(self.source.upload_id)
             if isinstance(self.source, UploadSourceIn)
             else SourceRef.sketch_option(self.source.sketch_option_id)
         )
-        return CreateVectorJob(source=source, client_ip_hash=ip_hash, options=self.options.to_domain())
+        return CreateVectorJob(
+            source=source,
+            client_ip_hash=ip_hash,
+            options=self.options.to_domain(),
+            idempotency_key=idempotency_key,
+        )

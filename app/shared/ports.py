@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
 from types import TracebackType
 from typing import Protocol, Self
@@ -53,4 +54,20 @@ class UnitOfWork(Protocol):
 
     def after_commit(self, fn: Callable[[], None]) -> None:
         """Run ``fn`` after a successful commit (never when the commit fails or is not reached)."""
+        ...
+
+
+@dataclass(frozen=True)
+class RateLimitDecision:
+    allowed: bool
+    limit: int
+    remaining: int  # after this hit; 0 when denied
+    reset_at: datetime  # when the oldest counted hit leaves the window (UTC)
+    retry_after_s: int  # 0 when allowed, >= 1 when denied
+    degraded: bool = False  # True when the store was down and the hit was allowed blindly
+
+
+class RateLimiter(Protocol):
+    async def hit(self, bucket: str, key: str) -> RateLimitDecision:
+        """Count one hit for key in bucket if under the limit. A denied hit is not counted."""
         ...

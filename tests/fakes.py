@@ -4,14 +4,25 @@ import dataclasses
 import itertools
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import UTC, date, datetime, timedelta
 from types import TracebackType
 from typing import Any, Self
 
+from fastapi import FastAPI
+
+from app.container import get_ai_budget, get_rate_limiter
 from app.features.jobs.domain import Job, ProgressEvent
-from app.features.jobs.ports import ProgressCallback, ProgressSubscription
+from app.features.jobs.ports import DuplicateIdempotencyKey, ProgressCallback, ProgressSubscription
 from app.features.sketch_jobs.adapters.fake import render_fake_sketch
-from app.features.sketch_jobs.domain import ALL_STYLES, PhotoSource, SketchOption, SketchStyle
+from app.features.sketch_jobs.domain import (
+    ALL_STYLES,
+    AiBudgetExhausted,
+    AiUsage,
+    BudgetReservation,
+    PhotoSource,
+    SketchOption,
+    SketchStyle,
+)
 from app.features.uploads.domain import ImageKind, Upload
 from app.features.vector_jobs.domain import (
     ExportFormat,
@@ -25,7 +36,8 @@ from app.features.vector_jobs.domain import (
 )
 from app.features.vector_jobs.ports import Exporter
 from app.shared.errors import NotFound
-from app.shared.ports import ObjectNotFound
+from app.shared.http.rate_limit import RecordingRateLimiter
+from app.shared.ports import ObjectNotFound, RateLimitDecision, RateLimiter
 
 
 class FakeCheck:
@@ -178,6 +190,7 @@ class JobStore:
         self.options: dict[str, SketchOption] = {}
         self.committed = 0
         self.fail_commit: Exception | None = None
+        self.hide_idempotency_once = False
 
 
 class InMemoryJobRepository:
@@ -194,6 +207,15 @@ class InMemoryJobRepository:
 
     async def save(self, job: Job) -> None:
         self.pending[job.id] = copy.deepcopy(job)
+
+    async def find_by_idempotency(self, client_ip_hash: str, key: str) -> Job | None:
+        if self._store.hide_idempotency_once:
+            self._store.hide_idempotency_once = False
+            return None
+        for job in self._store.jobs.values():
+            if job.client_ip_hash == client_ip_hash and job.idempotency_key == key:
+                return copy.deepcopy(job)
+        return None
 
 
 class FakeJobsUoW:
@@ -220,6 +242,16 @@ class FakeJobsUoW:
     async def commit(self) -> None:
         if self._store.fail_commit is not None:
             raise self._store.fail_commit
+        for pending in self.jobs.pending.values():
+            if pending.idempotency_key is None:
+                continue
+            for existing in self._store.jobs.values():
+                if (
+                    existing.id != pending.id
+                    and existing.client_ip_hash == pending.client_ip_hash
+                    and existing.idempotency_key == pending.idempotency_key
+                ):
+                    raise DuplicateIdempotencyKey
         self._store.jobs.update(self.jobs.pending)
         self.jobs.pending.clear()
         self._store.committed += 1
@@ -325,8 +357,10 @@ class FakeJobQueue:
 class FakeSourceResolver:
     def __init__(self, sources: dict[str, SourceImage] | None = None) -> None:
         self.sources = sources if sources is not None else {}
+        self.calls: list[str] = []
 
     async def resolve(self, source: SourceRef) -> SourceImage:
+        self.calls.append(source.id)
         try:
             return self.sources[source.id]
         except KeyError:
@@ -482,3 +516,103 @@ class FakeProgressBus:
 
     def events_for(self, job_id: str) -> list[ProgressEvent]:
         return [ev for jid, ev in self.published if jid == job_id]
+
+
+FIXED_NOW = datetime(2026, 12, 11, 12, 0, tzinfo=UTC)
+
+
+class FakeRateLimiter:
+    def __init__(self, limit: int = 1000, *, retry_after_s: int = 60, now: datetime = FIXED_NOW) -> None:
+        self._limit = limit
+        self._retry_after_s = retry_after_s
+        self._now = now
+        self._counts: dict[tuple[str, str], int] = {}
+        self.hits: list[tuple[str, str]] = []
+
+    async def hit(self, bucket: str, key: str) -> RateLimitDecision:
+        self.hits.append((bucket, key))
+        count = self._counts.get((bucket, key), 0)
+        reset_at = self._now + timedelta(seconds=60)
+        if count >= self._limit:
+            return RateLimitDecision(
+                allowed=False,
+                limit=self._limit,
+                remaining=0,
+                reset_at=reset_at,
+                retry_after_s=self._retry_after_s,
+            )
+        self._counts[(bucket, key)] = count + 1
+        return RateLimitDecision(
+            allowed=True,
+            limit=self._limit,
+            remaining=self._limit - count - 1,
+            reset_at=reset_at,
+            retry_after_s=0,
+        )
+
+
+class FakeAiBudget:
+    def __init__(
+        self,
+        cap_images: int | None = None,
+        *,
+        fail: Exception | None = None,
+        day: date = date(2026, 12, 11),
+        unit_cost_micros: int = 39000,
+    ) -> None:
+        self._cap = cap_images
+        self._fail = fail
+        self._day = day
+        self._unit = unit_cost_micros
+        self.held = 0
+        self.spent = 0
+        self.calls = 0
+        self.images = 0
+        self.reserved: list[tuple[str, int]] = []
+        self.settled: list[tuple[BudgetReservation, int, int]] = []
+        self._settled_ids: set[str] = set()
+        self.fail_settle: Exception | None = None
+
+    async def reserve(self, job_id: str, images: int) -> BudgetReservation:
+        if self._fail is not None:
+            raise self._fail
+        if self._cap is not None and self.held + self.spent + images > self._cap:
+            raise AiBudgetExhausted(retry_after_s=3600)
+        self.held += images
+        self.reserved.append((job_id, images))
+        return BudgetReservation(job_id, self._day, images, self._unit)
+
+    async def settle(self, reservation: BudgetReservation, *, images: int, calls: int) -> None:
+        if self.fail_settle is not None:
+            raise self.fail_settle
+        self.settled.append((reservation, images, calls))
+        if reservation.job_id in self._settled_ids:
+            return
+        self._settled_ids.add(reservation.job_id)
+        charged = min(max(images, 0), reservation.images)
+        self.held = max(0, self.held - reservation.images)
+        self.spent += charged
+        self.calls += calls
+        self.images += charged
+
+    async def usage(self, day: date) -> AiUsage | None:
+        if day != self._day or not (self.held or self.spent or self.calls):
+            return None
+        return AiUsage(day, self.calls, self.images, self.spent * self._unit, self.held * self._unit)
+
+
+class FakeAiUsageRepository:
+    def __init__(self) -> None:
+        self.rows: dict[date, AiUsage] = {}
+
+    async def upsert(self, usage: AiUsage) -> None:
+        self.rows[usage.day] = usage
+
+
+def override_limits(
+    app: FastAPI, limiter: RateLimiter | None = None, budget: FakeAiBudget | None = None
+) -> None:
+    shared = limiter if limiter is not None else FakeRateLimiter()
+    app.dependency_overrides[get_rate_limiter] = lambda: RecordingRateLimiter(shared)
+    shared_budget = budget if budget is not None else FakeAiBudget()
+    app.dependency_overrides[get_ai_budget] = lambda: shared_budget

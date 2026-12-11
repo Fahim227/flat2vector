@@ -149,3 +149,27 @@ def test_finalize_calls_the_container(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(container, "finalize_sketch_job", fake)
     finalize_sketch_job([{"a": 1}], "job_x")
     assert seen == [("job_x", [{"a": 1}])]
+
+
+def test_rollup_task_options_and_beat_schedule(monkeypatch: pytest.MonkeyPatch, test_settings: Any) -> None:
+    from app.workers.config import create_celery
+
+    assert tasks.rollup_ai_usage.name == "maintenance.ai_usage_rollup"
+    assert tasks.rollup_ai_usage.queue == "maintenance"  # type: ignore[attr-defined]
+    called: list[bool] = []
+
+    async def fake_rollup() -> list[str]:
+        called.append(True)
+        return []
+
+    monkeypatch.setattr(container, "rollup_ai_usage", fake_rollup)
+    tasks.rollup_ai_usage()
+    assert called == [True]
+    schedule = create_celery(test_settings).conf.beat_schedule
+    assert schedule == {
+        "ai-usage-rollup": {
+            "task": "maintenance.ai_usage_rollup",
+            "schedule": 3600.0,
+            "options": {"queue": "maintenance"},
+        }
+    }

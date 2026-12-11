@@ -1,13 +1,33 @@
+import hashlib
+import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Any, Self
 
 from app.features.jobs.state_machine import JobStatus, can_transition
-from app.shared.errors import InvalidState
+from app.shared.errors import DomainError, InvalidState
 
 JOB_ID_RE = re.compile(r"^job_[0-9A-Za-z]{22}$")
+IDEMPOTENCY_KEY_PATTERN = r"^[\x21-\x7e]{1,64}$"
+IDEMPOTENCY_DIFFERENT_REQUEST = (
+    "This Idempotency-Key was already used with a different request. Use a new key."
+)
+IDEMPOTENCY_EXPIRED = "This Idempotency-Key belongs to a job that has expired. Use a new key."
+
+
+class IdempotencyConflict(DomainError):
+    code = "idempotency_conflict"
+    title = "Idempotency key reused"
+    status = 409
+
+
+def request_fingerprint(payload: Mapping[str, Any]) -> str:
+    """SHA-256 of the canonical JSON of a validated request (key order does not matter)."""
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 class JobType(StrEnum):
@@ -45,6 +65,7 @@ class Job:
     expires_at: datetime
     sketch_option_id: str | None = None
     idempotency_key: str | None = None
+    request_hash: str | None = None
 
     @classmethod
     def new(
@@ -58,7 +79,11 @@ class Job:
         now: datetime,
         ttl: timedelta,
         sketch_option_id: str | None = None,
+        idempotency_key: str | None = None,
+        request_hash: str | None = None,
     ) -> Self:
+        if (idempotency_key is None) != (request_hash is None):
+            raise ValueError("idempotency_key and request_hash must be given together")
         if now.tzinfo is None or now.utcoffset() is None:
             raise ValueError("now must be timezone-aware")
         created_at = now.replace(microsecond=0)
@@ -79,7 +104,16 @@ class Job:
             finished_at=None,
             expires_at=created_at + ttl,
             sketch_option_id=sketch_option_id,
+            idempotency_key=idempotency_key,
+            request_hash=request_hash,
         )
+
+    def ensure_replay_of(self, request_hash: str, *, now: datetime) -> None:
+        """Raise IdempotencyConflict unless this job is a live job created by the same request."""
+        if self.request_hash != request_hash:
+            raise IdempotencyConflict(IDEMPOTENCY_DIFFERENT_REQUEST)
+        if self.is_expired(now):
+            raise IdempotencyConflict(IDEMPOTENCY_EXPIRED)
 
     def transition_to(self, new: JobStatus, *, now: datetime) -> None:
         if not can_transition(self.status, new):

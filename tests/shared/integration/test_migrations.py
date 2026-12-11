@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import inspect
+from sqlalchemy import Date, Integer, Numeric, Text, inspect
 from sqlalchemy.engine import Inspector
 from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -59,6 +59,33 @@ def _sketch_options_schema(
     return True, nullable, fks, uniques
 
 
+def _jobs_request_hash(insp: Inspector) -> tuple[bool, bool] | None:
+    if not insp.has_table("jobs"):
+        return None
+    cols = {c["name"]: c for c in insp.get_columns("jobs")}
+    col = cols.get("request_hash")
+    return None if col is None else (bool(col["nullable"]), isinstance(col["type"], Text))
+
+
+def _ai_usage_schema(insp: Inspector) -> tuple[bool, dict[str, tuple[bool, str]], list[str]]:
+    if not insp.has_table("ai_usage_daily"):
+        return False, {}, []
+    cols = {
+        c["name"]: (
+            bool(c["nullable"]),
+            "date"
+            if isinstance(c["type"], Date)
+            else "int"
+            if isinstance(c["type"], Integer)
+            else f"numeric({c['type'].precision},{c['type'].scale})"
+            if isinstance(c["type"], Numeric)
+            else "other",
+        )
+        for c in insp.get_columns("ai_usage_daily")
+    }
+    return True, cols, list(insp.get_pk_constraint("ai_usage_daily")["constrained_columns"])
+
+
 async def test_upgrade_head_then_downgrade_base(database_url: str, env: Callable[..., None]) -> None:
     env(
         DATABASE_URL=database_url,
@@ -83,6 +110,7 @@ async def test_upgrade_head_then_downgrade_base(database_url: str, env: Callable
         "error_code",
         "error_detail",
         "idempotency_key",
+        "request_hash",
         "started_at",
         "finished_at",
     }
@@ -103,6 +131,23 @@ async def test_upgrade_head_then_downgrade_base(database_url: str, env: Callable
     assert set(nullable) == {"id", "job_id", "style", "storage_key", "width", "height", "created_at"}
     assert fks == [("fk_sketch_options_job_id_jobs", "jobs")]
     assert uniques == ["uq_sketch_options_job_id_style"]
+
+    assert await _inspect(database_url, _jobs_request_hash) == (True, True)
+    exists, cols, pk = await _inspect(database_url, _ai_usage_schema)
+    assert exists
+    assert cols == {
+        "day": (False, "date"),
+        "calls": (False, "int"),
+        "estimated_cost_usd": (False, "numeric(10,4)"),
+    }
+    assert pk == ["day"]
+
+    await asyncio.to_thread(command.downgrade, cfg, "0004")
+    assert await _inspect(database_url, _jobs_request_hash) is None
+    exists, _, _ = await _inspect(database_url, _ai_usage_schema)
+    assert not exists
+    exists, _, _, _ = await _inspect(database_url, _jobs_schema)
+    assert exists  # 0004 and earlier stay in place
 
     await asyncio.to_thread(command.downgrade, cfg, "base")
     exists, _, _ = await _inspect(database_url, _uploads_schema)

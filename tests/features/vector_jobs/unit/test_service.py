@@ -2,14 +2,16 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from app.features.jobs.domain import IDEMPOTENCY_DIFFERENT_REQUEST, IDEMPOTENCY_EXPIRED, IdempotencyConflict
 from app.features.jobs.state_machine import JobStatus
 from app.features.vector_jobs.domain import ExportFormat, SourceImage, SourceRef, VectorOptions
 from app.features.vector_jobs.service import CreateVectorJob, VectorJobService
-from app.shared.errors import NotFound
+from app.shared.errors import NotFound, RateLimited
 from tests.fakes import (
     FakeClock,
     FakeIds,
     FakeJobQueue,
+    FakeRateLimiter,
     FakeSourceResolver,
     JobStore,
     fake_jobs_uow_factory,
@@ -21,7 +23,9 @@ OPTION_ID = "opt_" + "1".zfill(22)
 
 
 class Env:
-    def __init__(self) -> None:
+    def __init__(self, limit: int = 1000) -> None:
+        self.limiter = FakeRateLimiter(limit=limit)
+        self.clock = FakeClock(NOW)
         self.store = JobStore()
         self.queue = FakeJobQueue(self.store)
         self.resolver = FakeSourceResolver(
@@ -35,8 +39,9 @@ class Env:
             resolver=self.resolver,
             queue=self.queue,
             ids=FakeIds(),
-            clock=FakeClock(NOW),
+            clock=self.clock,
             ttl=timedelta(hours=24),
+            limiter=self.limiter,
         )
 
 
@@ -109,3 +114,90 @@ async def test_unknown_sketch_option_is_not_found() -> None:
         await env.svc.create(CreateVectorJob(SourceRef.sketch_option("opt_" + "9".zfill(22)), "h"))
     assert env.store.jobs == {}
     assert env.queue.enqueued == []
+
+
+IP = "h" * 64
+
+
+def _cmd(key: str | None = None, options: VectorOptions | None = None) -> CreateVectorJob:
+    return CreateVectorJob(SourceRef.upload(UPLOAD_ID), IP, options or VectorOptions(), idempotency_key=key)
+
+
+async def test_limiter_is_hit_before_the_resolver() -> None:
+    env = Env()
+    await env.svc.create(_cmd())
+    assert env.limiter.hits == [("vector_jobs", IP)]
+    assert env.resolver.calls == [UPLOAD_ID]
+
+
+async def test_denied_hit_skips_resolver_and_job() -> None:
+    env = Env(limit=1)
+    await env.svc.create(_cmd())
+    with pytest.raises(RateLimited):
+        await env.svc.create(_cmd())
+    assert env.resolver.calls == [UPLOAD_ID]
+    assert len(env.store.jobs) == 1
+    assert len(env.queue.enqueued) == 1
+
+
+async def test_same_key_and_body_replays_without_hit_or_enqueue() -> None:
+    env = Env()
+    first = await env.svc.create(_cmd("k1"))
+    second = await env.svc.create(_cmd("k1"))
+    assert second.id == first.id
+    assert len(env.limiter.hits) == 1
+    assert len(env.queue.enqueued) == 1
+    assert len(env.store.jobs) == 1
+    assert first.idempotency_key == "k1"
+    assert first.request_hash is not None
+
+
+async def test_same_key_other_options_conflicts() -> None:
+    env = Env()
+    await env.svc.create(_cmd("k1"))
+    with pytest.raises(IdempotencyConflict) as exc:
+        await env.svc.create(_cmd("k1", VectorOptions(detect_stitching=False)))
+    assert exc.value.message == IDEMPOTENCY_DIFFERENT_REQUEST
+    assert exc.value.status == 409
+
+
+async def test_expired_prior_job_conflicts() -> None:
+    env = Env()
+    await env.svc.create(_cmd("k1"))
+    env.clock.set(NOW + timedelta(hours=25))
+    with pytest.raises(IdempotencyConflict) as exc:
+        await env.svc.create(_cmd("k1"))
+    assert exc.value.message == IDEMPOTENCY_EXPIRED
+
+
+async def test_no_key_means_no_request_hash() -> None:
+    env = Env()
+    job = await env.svc.create(_cmd())
+    assert job.idempotency_key is None
+    assert job.request_hash is None
+
+
+async def test_same_key_from_another_ip_is_a_new_job() -> None:
+    env = Env()
+    a = await env.svc.create(_cmd("k1"))
+    b = await env.svc.create(CreateVectorJob(SourceRef.upload(UPLOAD_ID), "o" * 64, idempotency_key="k1"))
+    assert a.id != b.id
+
+
+async def test_lost_race_returns_the_winner_and_enqueues_once() -> None:
+    env = Env()
+    winner = await env.svc.create(_cmd("k1"))
+    env.store.hide_idempotency_once = True  # the loser's first lookup misses the winner's row
+    loser = await env.svc.create(_cmd("k1"))
+    assert loser.id == winner.id
+    assert len(env.store.jobs) == 1
+    assert len(env.queue.enqueued) == 1
+
+
+async def test_lost_race_with_another_body_conflicts() -> None:
+    env = Env()
+    await env.svc.create(_cmd("k1"))
+    env.store.hide_idempotency_once = True
+    with pytest.raises(IdempotencyConflict):
+        await env.svc.create(_cmd("k1", VectorOptions(detect_stitching=False)))
+    assert len(env.store.jobs) == 1

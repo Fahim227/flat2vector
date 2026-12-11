@@ -15,7 +15,8 @@ from app.features.uploads.imaging import ProcessedImage, strip_and_preview
 from app.features.uploads.ports import ImageClassifier, UploadsUnitOfWork
 from app.features.uploads.validation import Validator, ValidImage, run_validators
 from app.shared.errors import NotFound
-from app.shared.ports import Clock, IdFactory, ObjectStorage, UrlSigner
+from app.shared.limits.policy import Bucket, enforce
+from app.shared.ports import Clock, IdFactory, ObjectStorage, RateLimiter, UrlSigner
 
 
 @dataclass(frozen=True)
@@ -44,6 +45,7 @@ class UploadService:
         ids: IdFactory,
         clock: Clock,
         ttl: timedelta,
+        limiter: RateLimiter,
     ) -> None:
         self._uow = uow
         self._storage = storage
@@ -53,6 +55,7 @@ class UploadService:
         self._ids = ids
         self._clock = clock
         self._ttl = ttl
+        self._limiter = limiter
 
     def _prepare(self, data: bytes) -> _Prepared:
         valid = run_validators(self._validators, data)
@@ -63,6 +66,7 @@ class UploadService:
     async def create(
         self, data: bytes, filename: str | None, declared_kind: DeclaredKind, ip_hash: str
     ) -> UploadView:
+        await enforce(self._limiter, Bucket.UPLOADS, ip_hash)
         prepared = await asyncio.to_thread(self._prepare, data)
         upload = Upload.new(
             id=self._ids.new("upl"),

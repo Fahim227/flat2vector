@@ -5,7 +5,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Header, Request
 from fastapi.responses import RedirectResponse, StreamingResponse
 
-from app.container import get_job_events_service, get_job_query_service
+from app.container import get_job_events_service, get_job_query_service, limit_reads
 from app.features.jobs.schemas import JobOut, ProgressEventOut
 from app.features.jobs.service import JobEventsService, JobQueryService
 from app.shared.http.problem import ProblemOut
@@ -15,7 +15,12 @@ router = APIRouter(tags=["jobs"])
 PROBLEM = {"model": ProblemOut, "content": {"application/problem+json": {}}}
 
 
-@router.get("/jobs/{job_id}", response_model=JobOut, responses={404: PROBLEM})
+@router.get(
+    "/jobs/{job_id}",
+    response_model=JobOut,
+    responses={404: PROBLEM, 429: PROBLEM},
+    dependencies=[Depends(limit_reads)],
+)
 async def get_job(
     job_id: str,
     svc: Annotated[JobQueryService, Depends(get_job_query_service)],
@@ -27,7 +32,8 @@ async def get_job(
     "/jobs/{job_id}/files/{format}",
     status_code=302,
     response_class=RedirectResponse,
-    responses={404: PROBLEM, 409: PROBLEM},
+    responses={404: PROBLEM, 409: PROBLEM, 429: PROBLEM},
+    dependencies=[Depends(limit_reads)],
 )
 async def get_job_file(
     job_id: str,
@@ -50,7 +56,9 @@ def sse_frame(out: ProgressEventOut) -> str:
             "description": "Server-Sent Events; the last event is completed, failed or canceled.",
         },
         404: PROBLEM,
+        429: PROBLEM,
     },
+    dependencies=[Depends(limit_reads)],
 )
 async def job_events(
     job_id: str,

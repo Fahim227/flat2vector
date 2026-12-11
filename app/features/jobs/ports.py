@@ -8,12 +8,21 @@ from app.shared.ports import UnitOfWork
 ProgressCallback = Callable[[str, int], None]
 
 
+class DuplicateIdempotencyKey(Exception):
+    """Raised by JobsUnitOfWork.commit when (client_ip_hash, idempotency_key) already exists.
+
+    Nothing was written and no after-commit callback ran.
+    """
+
+
 class JobRepository(Protocol):
     async def add(self, job: Job) -> None: ...
 
     async def get(self, job_id: str, *, for_update: bool = False) -> Job | None: ...
 
     async def save(self, job: Job) -> None: ...
+
+    async def find_by_idempotency(self, client_ip_hash: str, key: str) -> Job | None: ...
 
 
 class JobsUnitOfWork(UnitOfWork, Protocol):

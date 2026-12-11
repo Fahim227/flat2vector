@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 import app.features.sketch_jobs.adapters.sql_repository  # noqa: F401  (registers SketchOptionRow for the FK)
 from app.features.jobs.adapters.sql_repository import SqlJobsUnitOfWork
 from app.features.jobs.domain import Job, JobError, JobType
+from app.features.jobs.ports import DuplicateIdempotencyKey
 from app.features.jobs.state_machine import JobStatus
 from app.features.uploads.adapters.sql_repository import SqlUploadsUnitOfWork  # registers UploadRow (FK)
 from app.features.uploads.domain import DeclaredKind, ImageKind, Upload
@@ -64,15 +65,17 @@ async def _upload(factory: async_sessionmaker[AsyncSession]) -> str:
     return uid
 
 
-def _job(upload_id: str) -> Job:
+def _job(upload_id: str, *, ip: str = "cd" * 32, key: str | None = None) -> Job:
     return Job.new(
         id="job_" + str(next(_counter)).zfill(22),
         type=JobType.VECTOR,
         upload_id=upload_id,
         params={"source": {"type": "upload", "upload_id": upload_id}},
-        client_ip_hash="cd" * 32,
+        client_ip_hash=ip,
         now=NOW,
         ttl=timedelta(hours=24),
+        idempotency_key=key,
+        request_hash=None if key is None else "hash-" + key,
     )
 
 
@@ -152,3 +155,66 @@ async def test_after_commit_runs_on_commit_not_on_rollback(
         uow.after_commit(lambda: seen.append("committed"))
         await uow.commit()
     assert seen == ["committed"]
+
+
+async def _commit(factory: async_sessionmaker[AsyncSession], job: Job) -> None:
+    async with SqlJobsUnitOfWork(factory) as uow:
+        await uow.jobs.add(job)
+        await uow.commit()
+
+
+async def test_request_hash_round_trip_and_find_by_idempotency(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    upload_id = await _upload(session_factory)
+    job = _job(upload_id, key="key-find")
+    await _commit(session_factory, job)
+    async with SqlJobsUnitOfWork(session_factory) as uow:
+        found = await uow.jobs.find_by_idempotency(job.client_ip_hash, "key-find")
+        assert found == job
+        assert found is not None and found.request_hash == "hash-key-find"
+        assert await uow.jobs.find_by_idempotency(job.client_ip_hash, "other") is None
+        assert await uow.jobs.find_by_idempotency("ef" * 32, "key-find") is None
+
+
+async def test_duplicate_key_raises_and_writes_nothing(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    upload_id = await _upload(session_factory)
+    await _commit(session_factory, _job(upload_id, key="key-dup"))
+    loser = _job(upload_id, key="key-dup")
+    ran: list[str] = []
+    with pytest.raises(DuplicateIdempotencyKey):
+        async with SqlJobsUnitOfWork(session_factory) as uow:
+            await uow.jobs.add(loser)
+            uow.after_commit(lambda: ran.append("enqueued"))
+            await uow.commit()
+    assert ran == []
+    async with SqlJobsUnitOfWork(session_factory) as uow:
+        assert await uow.jobs.get(loser.id) is None
+
+
+async def test_same_key_on_another_ip_and_null_keys_are_fine(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    upload_id = await _upload(session_factory)
+    await _commit(session_factory, _job(upload_id, key="key-ip"))
+    await _commit(session_factory, _job(upload_id, ip="ef" * 32, key="key-ip"))
+    for _ in range(3):
+        await _commit(session_factory, _job(upload_id))
+
+
+async def test_concurrent_commits_of_one_key_yield_exactly_one_duplicate_error(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    upload_id = await _upload(session_factory)
+
+    async def attempt() -> bool:
+        try:
+            await _commit(session_factory, _job(upload_id, key="key-race"))
+        except DuplicateIdempotencyKey:
+            return True
+        return False
+
+    results = await asyncio.gather(attempt(), attempt())
+    assert sorted(results) == [False, True]

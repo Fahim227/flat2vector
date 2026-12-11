@@ -12,6 +12,7 @@ from app.features.sketch_jobs.domain import (
     SKETCH_FAILURE_DETAILS,
     SKETCH_STAGE_MESSAGES,
     START_PROGRESS,
+    BudgetReservation,
     SketchGenerationError,
     SketchOption,
     SketchParams,
@@ -22,7 +23,7 @@ from app.features.sketch_jobs.domain import (
     sketch_failure,
 )
 from app.features.sketch_jobs.imaging import InvalidSketchImage, normalise_sketch, prepare_photo
-from app.features.sketch_jobs.ports import PhotoResolver, SketchGenerator, SketchUnitOfWork
+from app.features.sketch_jobs.ports import AiBudget, PhotoResolver, SketchGenerator, SketchUnitOfWork
 from app.features.sketch_jobs.prompt import PromptBuilder
 from app.shared.errors import NotFound
 from app.shared.ports import Clock, IdFactory, ObjectNotFound, ObjectStorage
@@ -50,6 +51,7 @@ class SketchJobRunner:
         prompts: PromptBuilder,
         ids: IdFactory,
         cost_per_image_usd: float,
+        budget: AiBudget,
     ) -> None:
         self._uow = uow
         self._clock = clock
@@ -60,12 +62,23 @@ class SketchJobRunner:
         self._prompts = prompts
         self._ids = ids
         self._cost = cost_per_image_usd
+        self._budget = budget
 
     async def _publish(self, job_id: str, event: ProgressEvent) -> None:
         try:
             await self._bus.publish(job_id, event)
         except Exception:
             log.warning("progress_publish_failed", exc_info=True)
+
+    async def _settle(self, job: Job, *, images: int, calls: int) -> None:
+        reservation = BudgetReservation.from_params(job.id, job.params.get("budget"))
+        if reservation is None:
+            log.info("ai_budget_no_reservation")
+            return
+        try:
+            await self._budget.settle(reservation, images=images, calls=calls)
+        except Exception:
+            log.error("ai_budget_settle_failed", exc_info=True)  # never fails the job
 
     async def _publish_progress(self, job: Job) -> None:
         message = SKETCH_STAGE_MESSAGES.get(job.stage) if job.stage is not None else None
@@ -102,6 +115,7 @@ class SketchJobRunner:
                     await uow.commit()
                     failed = False
             if failed:
+                await self._settle(job, images=0, calls=0)
                 await self._publish(job_id, ProgressEvent.from_job(job))
                 return None
             await self._publish_progress(job)
@@ -202,6 +216,7 @@ class SketchJobRunner:
             outcomes = [o for o in parsed if o is not None]
             if len(outcomes) != len(results):
                 log.warning("sketch_result_malformed", dropped=len(results) - len(outcomes))
+            calls = sum(o.calls for o in outcomes)
             async with self._uow() as uow:
                 job = await uow.jobs.get(job_id, for_update=True)
                 if job is None or job.status.is_terminal:
@@ -221,7 +236,6 @@ class SketchJobRunner:
                     options = await uow.options.list_for_job(job_id)
                     done = {o.style for o in options}
                     failed = [s for s in ALL_STYLES if s in params.styles and s not in done]
-                    calls = sum(o.calls for o in outcomes)
                     if options:
                         job.succeed(build_sketch_result(options, failed, calls, self._cost), now=now)
                     else:
@@ -240,6 +254,7 @@ class SketchJobRunner:
                         failed_styles=[s.value for s in failed],
                         status=job.status.value,
                     )
+            await self._settle(job, images=len(options), calls=calls)
             await self._publish(job_id, ProgressEvent.from_job(job))
 
 

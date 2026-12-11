@@ -34,6 +34,7 @@ from app.shared.ids import RandomIds
 from app.shared.storage.local import LocalStorage
 from app.workers.config import QUEUE_VECTOR, create_celery
 from tests.conftest import TEST_IP_SECRET
+from tests.fakes import FakeRateLimiter
 
 pytestmark = pytest.mark.integration
 
@@ -107,6 +108,7 @@ async def test_job_runs_through_real_worker_and_script(
             ids=RandomIds(),
             clock=clock,
             ttl=timedelta(hours=24),
+            limiter=FakeRateLimiter(),
         )
         events_service = JobEventsService(
             JobQueryService(partial(SqlJobsUnitOfWork, factory), storage, clock), bus

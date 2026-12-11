@@ -14,8 +14,18 @@ from app.main import create_app
 from app.shared.config import Settings
 from app.shared.http.client_ip import hash_ip
 from app.shared.http.middleware import MAX_REQUEST_BYTES
+from app.shared.http.rate_limit import RecordingRateLimiter
 from tests.conftest import TEST_IP_SECRET
-from tests.fakes import FakeClassifier, FakeClock, FakeIds, InMemoryStorage, UploadStore, fake_uow_factory
+from tests.fakes import (
+    FakeClassifier,
+    FakeClock,
+    FakeIds,
+    FakeRateLimiter,
+    InMemoryStorage,
+    UploadStore,
+    fake_uow_factory,
+    override_limits,
+)
 from tests.features.uploads.images import make_image, padded_png
 
 ClientFor = Callable[..., httpx.AsyncClient]
@@ -38,7 +48,10 @@ OUT_KEYS = {
 
 
 class Env:
-    def __init__(self, test_settings: Settings, classifier: FakeClassifier | None = None) -> None:
+    def __init__(
+        self, test_settings: Settings, classifier: FakeClassifier | None = None, limit: int = 1000
+    ) -> None:
+        self.limiter = FakeRateLimiter(limit=limit)
         self.store = UploadStore()
         self.storage = InMemoryStorage()
         self.classifier = classifier or FakeClassifier(ImageKind.FLAT_SKETCH, 0.94)
@@ -51,14 +64,16 @@ class Env:
             ids=FakeIds(),
             clock=FakeClock(datetime(2026, 1, 1, tzinfo=UTC)),
             ttl=timedelta(hours=24),
+            limiter=RecordingRateLimiter(self.limiter),
         )
         self.app: FastAPI = create_app(test_settings)
+        override_limits(self.app, self.limiter)
         self.app.dependency_overrides[get_upload_service] = lambda: self.service
 
 
 @pytest.fixture
 def make_env(test_settings: Settings) -> Callable[..., Env]:
-    return lambda classifier=None: Env(test_settings, classifier)
+    return lambda classifier=None, limit=1000: Env(test_settings, classifier, limit)
 
 
 def _files(data: bytes, name: str = "jacket.jpg") -> dict[str, Any]:
@@ -258,3 +273,46 @@ async def test_same_client_gets_same_ip_hash(make_env: Callable[..., Env], clien
     assert h != "127.0.0.1"
     assert len(h) == 64
     assert h == hash_ip("127.0.0.1", TEST_IP_SECRET)
+
+
+async def test_post_carries_rate_limit_headers(make_env: Callable[..., Env], client_for: ClientFor) -> None:
+    r = await client_for(make_env(limit=30).app).post(
+        "/v1/uploads", files=_files(JPEG), data={"declared_kind": "photo"}
+    )
+    assert r.status_code == 201
+    assert r.headers["ratelimit-limit"] == "30"
+    assert r.headers["ratelimit-remaining"] == "29"
+
+
+async def test_post_429_when_denied_and_nothing_stored(
+    make_env: Callable[..., Env], client_for: ClientFor
+) -> None:
+    env = make_env(limit=1)
+    client = client_for(env.app)
+    assert (
+        await client.post("/v1/uploads", files=_files(JPEG), data={"declared_kind": "photo"})
+    ).status_code == 201
+    stored = dict(env.storage.objects)
+    r = await client.post("/v1/uploads", files=_files(JPEG), data={"declared_kind": "photo"})
+    assert r.status_code == 429
+    assert r.headers["content-type"].startswith("application/problem+json")
+    assert r.headers["retry-after"] == "60"
+    assert r.headers["ratelimit-remaining"] == "0"
+    body = r.json()
+    assert body["code"] == "rate_limited"
+    assert body["title"] == "Too many uploads"
+    assert body["detail"] == "You can upload 1 images an hour. Try again in 1 min."
+    assert env.storage.objects == stored
+    assert len(env.store.uploads) == 1
+
+
+async def test_get_upload_is_read_limited(make_env: Callable[..., Env], client_for: ClientFor) -> None:
+    env = make_env(limit=1)
+    client = client_for(env.app)
+    created = (await client.post("/v1/uploads", files=_files(JPEG), data={"declared_kind": "photo"})).json()
+    first = await client.get(f"/v1/uploads/{created['id']}")
+    assert first.status_code == 200
+    assert first.headers["ratelimit-limit"] == "1"
+    r = await client.get(f"/v1/uploads/{created['id']}")
+    assert r.status_code == 429
+    assert r.json()["detail"] == "You can make 1 requests a minute. Try again in 1 min."

@@ -13,7 +13,7 @@ ClientFor = Callable[..., httpx.AsyncClient]
 
 FORMATS = ["svg", "pdf", "eps", "png", "zip"]
 SKETCH_JOBS = {
-    "enabled": False,
+    "enabled": True,
     "styles": ["technical", "clean", "bold"],
     "default_styles": ["technical", "clean", "bold"],
     "garment_types": ["auto", "polo", "t_shirt", "shirt", "trousers", "jacket"],
@@ -47,9 +47,15 @@ async def test_config_defaults_match_the_request_model(make_app: MakeApp, client
 async def test_config_reports_ai_enabled(
     test_settings: Settings, make_app: MakeApp, client_for: ClientFor
 ) -> None:
-    app = create_app(test_settings.model_copy(update={"ai_enabled": True}))
+    app = create_app(test_settings.model_copy(update={"ai_enabled": False}))
     r = await client_for(app).get("/v1/config")
-    assert r.json()["sketch_jobs"] == {**SKETCH_JOBS, "enabled": True}
+    assert r.json()["sketch_jobs"] == {**SKETCH_JOBS, "enabled": False}
+
+
+async def test_config_is_not_rate_limited(make_app: MakeApp, client_for: ClientFor) -> None:
+    r = await client_for(make_app([])).get("/v1/config")
+    assert "ratelimit-limit" not in r.headers
+    assert "ratelimit-remaining" not in r.headers
 
 
 async def test_sketch_config_defaults_match_the_request_model(
