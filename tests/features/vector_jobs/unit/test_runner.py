@@ -15,6 +15,7 @@ from app.features.vector_jobs.domain import (
 )
 from app.features.vector_jobs.runner import VectorJobRunner
 from tests.fakes import (
+    FakeCancelFlags,
     FakeClock,
     FakeExporter,
     FakeExporterLookup,
@@ -81,6 +82,7 @@ class Env:
         self.exporters = exporters if exporters is not None else _exporters()
         self.clock = FakeClock(NOW)
         self.bus = FakeProgressBus()
+        self.flags = FakeCancelFlags()
         self.resolver = FakeSourceResolver(
             {UPLOAD_ID: SourceImage(UPLOAD_ID, SOURCE_KEY)} if with_source else {}
         )
@@ -94,6 +96,7 @@ class Env:
             storage=self.storage,
             vectorizer=self.vectorizer,
             exporters=FakeExporterLookup(self.exporters),
+            flags=self.flags,
         )
 
     @property
@@ -393,3 +396,53 @@ async def test_a_missing_sketch_option_is_source_not_found() -> None:
     env = Env(job)
     await env.runner.run(JOB_ID)
     assert env.job.error == JobError("source_not_found", "The source image is no longer available.")
+
+
+async def test_canceled_before_vectorise_never_calls_the_vectorizer() -> None:
+    env = Env(_job())
+    env.flags.flags.add(JOB_ID)
+    env.job.transition_to(JobStatus.CANCELED, now=NOW)
+    await env.runner.run(JOB_ID)  # status already terminal: _start skips
+    assert env.vectorizer.calls == []
+
+    env = Env(_job())
+    # the flag appears after _start but before the vectoriser: checkpoint raises
+    original_get = env.storage.get
+
+    async def get_then_flag(key: str) -> bytes:
+        env.flags.flags.add(JOB_ID)
+        env.job.transition_to(JobStatus.CANCELED, now=NOW)
+        return await original_get(key)
+
+    env.storage.get = get_then_flag  # type: ignore[method-assign]
+    await env.runner.run(JOB_ID)
+    assert env.vectorizer.calls == []
+    assert not [k for k in env.storage.objects if k.startswith(f"results/{JOB_ID}/")]
+    assert env.job.status is JobStatus.CANCELED
+
+
+async def test_canceled_after_the_first_export_deletes_what_was_written() -> None:
+    env = Env(_job())
+    first = env.exporters[0]
+    original_export = first.export
+
+    def export_then_cancel(data: object) -> bytes:
+        out = original_export(data)  # type: ignore[arg-type]
+        env.flags.flags.add(JOB_ID)
+        env.job.transition_to(JobStatus.CANCELED, now=NOW)
+        return out
+
+    first.export = export_then_cancel  # type: ignore[method-assign]
+    seen_during: list[set[str]] = []
+    original_put = env.storage.put
+
+    async def put(key: str, data: bytes, content_type: str) -> None:
+        await original_put(key, data, content_type)
+        seen_during.append({k for k in env.storage.objects if k.startswith(f"results/{JOB_ID}/")})
+
+    env.storage.put = put  # type: ignore[method-assign]
+    await env.runner.run(JOB_ID)
+    assert seen_during == [{f"results/{JOB_ID}/vector.svg"}]  # only the first export was written
+    assert [k for k in env.storage.objects if k.startswith(f"results/{JOB_ID}/")] == []
+    assert env.job.status is JobStatus.CANCELED
+    assert len(env.exporters[1].calls) == 0

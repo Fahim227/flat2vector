@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 
 from app.shared.storage.local import LocalStorage
-from tests.shared.storage_contract import check_storage_contract
+from tests.shared.storage_contract import check_delete_prefix_contract, check_storage_contract
 
 
 def _tmp_files(root: Path) -> list[Path]:
@@ -42,3 +42,19 @@ def test_root_created_on_init(tmp_path: Path) -> None:
     storage = LocalStorage(root)
     assert root.is_dir()
     assert storage.root == root
+
+
+async def test_satisfies_delete_prefix_contract(tmp_path: Path) -> None:
+    await check_delete_prefix_contract(LocalStorage(tmp_path))
+
+
+async def test_delete_prefix_removes_emptied_directories_but_keeps_the_root(tmp_path: Path) -> None:
+    storage = LocalStorage(tmp_path / "root")
+    await storage.put("results/job_1/vector.svg", b"x", "image/svg+xml")
+    await storage.put("results/job_2/vector.svg", b"x", "image/svg+xml")
+    assert await storage.delete_prefix("results/job_1/") == 1
+    assert not (tmp_path / "root" / "results" / "job_1").exists()
+    assert (tmp_path / "root" / "results" / "job_2" / "vector.svg").exists()
+    assert await storage.delete_prefix("results/job_2/") == 1
+    assert not (tmp_path / "root" / "results").exists()
+    assert (tmp_path / "root").is_dir()

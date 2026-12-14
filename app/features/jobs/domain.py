@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Any, Self
 
 from app.features.jobs.state_machine import JobStatus, can_transition
@@ -16,6 +17,9 @@ IDEMPOTENCY_DIFFERENT_REQUEST = (
     "This Idempotency-Key was already used with a different request. Use a new key."
 )
 IDEMPOTENCY_EXPIRED = "This Idempotency-Key belongs to a job that has expired. Use a new key."
+
+
+CANCEL_NOT_ALLOWED = "Only a queued or running job can be canceled."
 
 
 class IdempotencyConflict(DomainError):
@@ -33,6 +37,23 @@ def request_fingerprint(payload: Mapping[str, Any]) -> str:
 class JobType(StrEnum):
     VECTOR = "vector"
     SKETCH = "sketch"
+
+
+# Longest a job may stay `running` before the stuck-job sweep (limit + margin) fails it.
+# vector = the Celery hard time_limit; sketch = the whole chord
+# (3 styles x up to 4 calls x 65 s with backoff, plus queueing).
+RUN_HARD_LIMIT_S: Mapping[JobType, int] = MappingProxyType({JobType.VECTOR: 180, JobType.SKETCH: 600})
+
+
+class JobCanceled(Exception):
+    """Raised inside a runner when the job's stop flag is set.
+
+    Never a DomainError: it must not fail the job.
+    """
+
+    def __init__(self, job_id: str) -> None:
+        super().__init__(f"Job {job_id} was canceled")
+        self.job_id = job_id
 
 
 @dataclass(frozen=True)

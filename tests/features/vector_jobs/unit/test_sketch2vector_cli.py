@@ -1,9 +1,14 @@
+import asyncio
+import glob
 import json
+import os
+import tempfile
 import time
 from pathlib import Path
 
 import pytest
 
+from app.features.jobs.domain import JobCanceled
 from app.features.vector_jobs.adapters.sketch2vector_cli import (
     Sketch2VectorCli,
     build_args,
@@ -166,3 +171,33 @@ async def test_raising_on_progress_propagates(tmp_path: Path) -> None:
 
     with pytest.raises(Stop):
         await Sketch2VectorCli(write_script(tmp_path, "ok")).vectorize(b"x", "jpg", VectorOptions(), boom)
+
+
+async def test_job_canceled_from_on_progress_kills_the_script_fast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    procs: list[asyncio.subprocess.Process] = []
+    real = asyncio.create_subprocess_exec
+
+    async def recording(*args: object, **kwargs: object) -> asyncio.subprocess.Process:
+        proc = await real(*args, **kwargs)  # type: ignore[arg-type]
+        procs.append(proc)
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", recording)
+    pattern = os.path.join(tempfile.gettempdir(), "f2v-vector-*")
+    before = set(glob.glob(pattern))
+
+    def stop(stage: str, percent: int) -> None:
+        raise JobCanceled("job_x")
+
+    cli = Sketch2VectorCli(write_script(tmp_path, "slow_stages"))
+    start = time.perf_counter()
+    with pytest.raises(JobCanceled):
+        await cli.vectorize(b"x", "jpg", VectorOptions(), stop)
+    assert time.perf_counter() - start < 5
+    assert len(procs) == 1
+    assert procs[0].returncode is not None
+    with pytest.raises(ProcessLookupError):
+        os.kill(procs[0].pid, 0)
+    assert set(glob.glob(pattern)) == before

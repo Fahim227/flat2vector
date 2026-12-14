@@ -269,7 +269,22 @@ async def test_generate_job_cancelled_while_the_ai_works() -> None:
     out = await env.runner.generate(JOB_ID, T, attempt=1, final=False)
     assert (out.ok, out.error, out.calls) == (False, JOB_NOT_RUNNING, 1)
     assert env.store.options == {}
-    assert f"sketches/{JOB_ID}/technical.png" in env.storage.objects  # left for B7
+    assert f"sketches/{JOB_ID}/technical.png" not in env.storage.objects  # the late PNG is deleted
+
+
+async def test_generate_late_png_delete_failure_is_logged_and_outcome_unchanged() -> None:
+    env = await _running()
+
+    async def cancel_during_call(*_: Any, **__: Any) -> bytes:
+        env.store.jobs[JOB_ID].status = JobStatus.CANCELED
+        return render_fake_sketch(T)
+
+    env.generator.generate = cancel_during_call  # type: ignore[method-assign]
+    env.storage.fail_delete = RuntimeError("store down")
+    with structlog.testing.capture_logs() as logs:
+        out = await env.runner.generate(JOB_ID, T, attempt=1, final=False)
+    assert (out.ok, out.error, out.calls) == (False, JOB_NOT_RUNNING, 1)
+    assert any(entry["event"] == "sketch_orphan_delete_failed" for entry in logs)
 
 
 async def test_generate_unexpected_error_is_internal_error() -> None:

@@ -1,8 +1,9 @@
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager
+from datetime import datetime
 from typing import Protocol
 
-from app.features.jobs.domain import Job, ProgressEvent
+from app.features.jobs.domain import Job, JobType, ProgressEvent
 from app.shared.ports import UnitOfWork
 
 ProgressCallback = Callable[[str, int], None]
@@ -24,6 +25,13 @@ class JobRepository(Protocol):
 
     async def find_by_idempotency(self, client_ip_hash: str, key: str) -> Job | None: ...
 
+    async def lock_running_started_before(self, job_type: JobType, cutoff: datetime, limit: int) -> list[Job]:
+        """Running jobs of job_type with started_at < cutoff, oldest first, locked.
+
+        Rows locked elsewhere are skipped.
+        """
+        ...
+
 
 class JobsUnitOfWork(UnitOfWork, Protocol):
     @property
@@ -33,6 +41,29 @@ class JobsUnitOfWork(UnitOfWork, Protocol):
 class JobQueue(Protocol):
     def enqueue(self, job: Job) -> None:
         """Hand the job to the worker. Sync; call it after the commit."""
+        ...
+
+    def revoke(self, job: Job) -> None:
+        """Best effort: tell workers to drop the job's queued task. Sync; may raise (callers log)."""
+        ...
+
+
+class CancelFlags(Protocol):
+    async def set(self, job_id: str) -> None:
+        """Mark the job as 'stop now'. Never raises (logs instead)."""
+        ...
+
+    async def is_set(self, job_id: str) -> bool:
+        """False when unset or when the store is down (logged). Never raises."""
+        ...
+
+
+class JobStoppedHook(Protocol):
+    async def job_stopped(self, job: Job, *, was_running: bool) -> None:
+        """Called after a cancel or sweep committed a terminal status for job.
+
+        May raise; callers log and continue.
+        """
         ...
 
 

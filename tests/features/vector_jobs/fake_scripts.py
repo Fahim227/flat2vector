@@ -21,6 +21,18 @@ for line in (
 open(out, "w").write('<svg xmlns="http://www.w3.org/2000/svg"><g id="Garment_1"/></svg>')
 """
 
+_SLOW_STAGES_BODY = """
+import sys, time
+print("[1/6] Ink        (10x10, working at x1)")
+sys.stdout.flush()
+time.sleep(30)
+"""
+
+_SLOW_OK_BODY = _OK_BODY.replace(
+    "    print(line)\n",
+    '    print(line)\n    if line.startswith("[2/6]"):\n        sys.stdout.flush()\n        time.sleep(4)\n',
+)
+
 _SUMMARY = """
 print("  Outlines: 24  Seams: 126  Fine lines: 58  Stitch rows: 108  Hardware: 6  Zippers: 1  Fills: 0")
 print("  Garment outer lines: 2")
@@ -37,6 +49,8 @@ _SCRIPTS = {
     "crash": "raise RuntimeError('boom')\n",
     "no_output": "print('[1/6] Ink')\n",
     "slow": "import time\ntime.sleep(30)\n",
+    "slow_stages": _SLOW_STAGES_BODY,
+    "slow_ok": _SLOW_OK_BODY.format(summary=_SUMMARY + _ACCURACY),
 }
 
 

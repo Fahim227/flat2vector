@@ -1,4 +1,5 @@
 import time
+import uuid
 
 import pytest
 from celery.contrib.testing.worker import start_worker
@@ -32,14 +33,16 @@ async def test_ping_round_trips_through_real_worker(redis_url: str) -> None:
 
 async def test_worker_check_false_without_worker(redis_url: str) -> None:
     app = create_celery(_settings(redis_url))
-    check = WorkerCheck(app, PING_TASK_NAME, PING_QUEUE, timeout_s=1.0)
+    queue = f"ping-absent-{uuid.uuid4().hex}"  # no worker anywhere consumes this queue
+    check = WorkerCheck(app, PING_TASK_NAME, queue, timeout_s=1.0)
     start = time.perf_counter()
     try:
         result = await check.check()
     except Exception:  # celery.exceptions.TimeoutError is what a missing worker produces
         result = False
-    assert result is False
-    assert time.perf_counter() - start < 3.0
+    elapsed = time.perf_counter() - start
+    assert result is False, f"a worker answered on {queue}"
+    assert elapsed < 3.0, f"took {elapsed:.2f}s"
 
 
 async def test_redis_check_up_and_down(redis_url: str) -> None:

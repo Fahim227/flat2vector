@@ -9,6 +9,16 @@ class ObjectNotFound(LookupError):
     """Raised by ObjectStorage.get when the key does not exist (every adapter)."""
 
 
+class ObjectDeleteFailed(Exception):
+    """Raised by ObjectStorage.delete_prefix when the store refused to delete some keys."""
+
+
+def validate_prefix(prefix: str) -> None:
+    """Raise ValueError for an empty prefix, a leading '/' or a '..' segment (delete_prefix guard)."""
+    if prefix == "" or prefix.startswith("/") or ".." in prefix.split("/"):
+        raise ValueError("invalid prefix")
+
+
 class ObjectStorage(Protocol):
     async def put(self, key: str, data: bytes, content_type: str) -> None:
         """Store ``data`` under ``key``; overwrites an existing object."""
@@ -16,6 +26,13 @@ class ObjectStorage(Protocol):
 
     async def get(self, key: str) -> bytes:
         """Return the object bytes; raises ObjectNotFound if the key does not exist."""
+        ...
+
+    async def delete_prefix(self, prefix: str) -> int:
+        """Delete every object whose key starts with prefix; return how many. Idempotent (0 when none).
+
+        Raises ValueError for an empty prefix or one with '..' or a leading '/'. Raises ObjectDeleteFailed.
+        """
         ...
 
 

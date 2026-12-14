@@ -79,6 +79,7 @@ ignore_imports = [
     "app.features.vector_jobs.tasks -> app.container",
     "app.features.sketch_jobs.api -> app.container",
     "app.features.sketch_jobs.tasks -> app.container",
+    "app.features.maintenance.tasks -> app.container",
 ]
 
 [[tool.importlinter.contracts]]

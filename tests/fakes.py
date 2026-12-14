@@ -11,8 +11,9 @@ from typing import Any, Self
 from fastapi import FastAPI
 
 from app.container import get_ai_budget, get_rate_limiter
-from app.features.jobs.domain import Job, ProgressEvent
+from app.features.jobs.domain import Job, JobType, ProgressEvent
 from app.features.jobs.ports import DuplicateIdempotencyKey, ProgressCallback, ProgressSubscription
+from app.features.jobs.state_machine import JobStatus
 from app.features.sketch_jobs.adapters.fake import render_fake_sketch
 from app.features.sketch_jobs.domain import (
     ALL_STYLES,
@@ -37,7 +38,7 @@ from app.features.vector_jobs.domain import (
 from app.features.vector_jobs.ports import Exporter
 from app.shared.errors import NotFound
 from app.shared.http.rate_limit import RecordingRateLimiter
-from app.shared.ports import ObjectNotFound, RateLimitDecision, RateLimiter
+from app.shared.ports import ObjectNotFound, RateLimitDecision, RateLimiter, validate_prefix
 
 
 class FakeCheck:
@@ -97,6 +98,8 @@ class FakeIds:
 class InMemoryStorage:
     def __init__(self) -> None:
         self.objects: dict[str, tuple[bytes, str]] = {}
+        self.fail_delete: Exception | None = None
+        self.delete_calls: list[str] = []
 
     async def put(self, key: str, data: bytes, content_type: str) -> None:
         self.objects[key] = (data, content_type)
@@ -106,6 +109,16 @@ class InMemoryStorage:
             return self.objects[key][0]
         except KeyError:
             raise ObjectNotFound(key) from None
+
+    async def delete_prefix(self, prefix: str) -> int:
+        validate_prefix(prefix)
+        self.delete_calls.append(prefix)
+        if self.fail_delete is not None:
+            raise self.fail_delete
+        doomed = [k for k in self.objects if k.startswith(prefix)]
+        for key in doomed:
+            del self.objects[key]
+        return len(doomed)
 
     def signed_url(self, key: str, ttl_seconds: int = 900, *, download_name: str | None = None) -> str:
         url = f"https://signed.test/{key}?ttl={ttl_seconds}"
@@ -207,6 +220,18 @@ class InMemoryJobRepository:
 
     async def save(self, job: Job) -> None:
         self.pending[job.id] = copy.deepcopy(job)
+
+    async def lock_running_started_before(self, job_type: JobType, cutoff: datetime, limit: int) -> list[Job]:
+        found = [
+            j
+            for j in self._store.jobs.values()
+            if j.status is JobStatus.RUNNING
+            and j.type is job_type
+            and j.started_at is not None
+            and j.started_at < cutoff
+        ]
+        found.sort(key=lambda j: j.started_at or cutoff)
+        return [copy.deepcopy(j) for j in found[:limit]]
 
     async def find_by_idempotency(self, client_ip_hash: str, key: str) -> Job | None:
         if self._store.hide_idempotency_once:
@@ -349,9 +374,16 @@ class FakeJobQueue:
     def __init__(self, store: JobStore) -> None:
         self._store = store
         self.enqueued: list[tuple[str, bool]] = []
+        self.revoked: list[str] = []
+        self.revoke_error: Exception | None = None
 
     def enqueue(self, job: Job) -> None:
         self.enqueued.append((job.id, job.id in self._store.jobs))
+
+    def revoke(self, job: Job) -> None:
+        if self.revoke_error is not None:
+            raise self.revoke_error
+        self.revoked.append(job.id)
 
 
 class FakeSourceResolver:
@@ -430,12 +462,108 @@ class FakeExporterLookup:
             raise UnsupportedFormat(f"No exporter for format '{fmt}'.") from None
 
 
+class FakeCeleryControl:
+    def __init__(self) -> None:
+        self.revoked: list[str] = []
+
+    def revoke(self, task_id: str, **kwargs: Any) -> None:
+        self.revoked.append(task_id)
+
+
 class FakeCelery:
     def __init__(self) -> None:
         self.sent: list[dict[str, Any]] = []
+        self.control = FakeCeleryControl()
 
     def send_task(self, name: str, **kwargs: Any) -> None:
         self.sent.append({"name": name, **kwargs})
+
+
+class FakeCancelFlags:
+    def __init__(self, fail: bool = False) -> None:
+        self.fail = fail
+        self.flags: set[str] = set()
+        self.set_calls: list[str] = []
+
+    async def set(self, job_id: str) -> None:
+        self.set_calls.append(job_id)
+        if not self.fail:
+            self.flags.add(job_id)
+
+    async def is_set(self, job_id: str) -> bool:
+        return False if self.fail else job_id in self.flags
+
+
+class RecordingStopHook:
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error = error
+        self.calls: list[tuple[str, bool]] = []
+
+    async def job_stopped(self, job: Job, *, was_running: bool) -> None:
+        self.calls.append((job.id, was_running))
+        if self.error is not None:
+            raise self.error
+
+
+class FakeRetentionRepository:
+    def __init__(self, job_store: JobStore, uploads: dict[str, Upload]) -> None:
+        self._jobs = job_store
+        self._uploads = uploads
+        self.doomed_jobs: list[str] = []
+        self.doomed_uploads: list[str] = []
+
+    async def delete_expired_jobs(self, now: datetime, limit: int) -> list[str]:
+        expired = sorted(
+            (j for j in self._jobs.jobs.values() if j.expires_at < now), key=lambda j: j.expires_at
+        )
+        self.doomed_jobs = [j.id for j in expired[:limit]]
+        return list(self.doomed_jobs)
+
+    async def delete_expired_uploads(self, now: datetime, limit: int) -> list[str]:
+        used = {j.upload_id for j in self._jobs.jobs.values()}
+        expired = sorted(
+            (u for u in self._uploads.values() if u.expires_at < now and u.id not in used),
+            key=lambda u: u.expires_at,
+        )
+        self.doomed_uploads = [u.id for u in expired[:limit]]
+        return list(self.doomed_uploads)
+
+
+class FakeRetentionUoW:
+    """Deletes happen on commit only; leaving without a commit keeps every row."""
+
+    def __init__(self, job_store: JobStore, uploads: dict[str, Upload]) -> None:
+        self._job_store = job_store
+        self._uploads = uploads
+        self.retention = FakeRetentionRepository(job_store, uploads)
+        self.commits = 0
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        return None
+
+    def after_commit(self, fn: Callable[[], None]) -> None:
+        raise NotImplementedError
+
+    async def commit(self) -> None:
+        self.commits += 1
+        for job_id in self.retention.doomed_jobs:
+            del self._job_store.jobs[job_id]
+            gone = {oid for oid, o in self._job_store.options.items() if o.job_id == job_id}
+            for oid in gone:
+                del self._job_store.options[oid]
+            for other in self._job_store.jobs.values():
+                if other.sketch_option_id in gone:
+                    other.sketch_option_id = None
+        for upload_id in self.retention.doomed_uploads:
+            del self._uploads[upload_id]
 
 
 class FakeProgressSubscription:

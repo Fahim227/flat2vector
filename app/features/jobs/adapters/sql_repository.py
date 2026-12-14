@@ -119,6 +119,22 @@ class SqlJobRepository:
         ).scalar_one_or_none()
         return _to_domain(row) if row is not None else None
 
+    async def lock_running_started_before(self, job_type: JobType, cutoff: datetime, limit: int) -> list[Job]:
+        rows = (
+            await self._session.execute(
+                select(JobRow)
+                .where(
+                    JobRow.status == "running",
+                    JobRow.type == job_type.value,
+                    JobRow.started_at < cutoff,
+                )
+                .order_by(JobRow.started_at)
+                .limit(limit)
+                .with_for_update(skip_locked=True)
+            )
+        ).scalars()
+        return [_to_domain(row) for row in rows]
+
 
 class SqlJobsUnitOfWork(SqlUnitOfWork):
     jobs: SqlJobRepository

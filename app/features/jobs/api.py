@@ -5,9 +5,14 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Header, Request
 from fastapi.responses import RedirectResponse, StreamingResponse
 
-from app.container import get_job_events_service, get_job_query_service, limit_reads
+from app.container import (
+    get_job_cancel_service,
+    get_job_events_service,
+    get_job_query_service,
+    limit_reads,
+)
 from app.features.jobs.schemas import JobOut, ProgressEventOut
-from app.features.jobs.service import JobEventsService, JobQueryService
+from app.features.jobs.service import JobCancelService, JobEventsService, JobQueryService
 from app.shared.http.problem import ProblemOut
 
 router = APIRouter(tags=["jobs"])
@@ -41,6 +46,21 @@ async def get_job_file(
     svc: Annotated[JobQueryService, Depends(get_job_query_service)],
 ) -> RedirectResponse:
     return RedirectResponse(await svc.file_url(job_id, format), status_code=302)
+
+
+@router.post(
+    "/jobs/{job_id}/cancel",
+    status_code=202,
+    response_model=JobOut,
+    responses={404: PROBLEM, 409: PROBLEM, 429: PROBLEM},
+    dependencies=[Depends(limit_reads)],
+)
+async def cancel_job(
+    job_id: str,
+    svc: Annotated[JobCancelService, Depends(get_job_cancel_service)],
+    queries: Annotated[JobQueryService, Depends(get_job_query_service)],
+) -> JobOut:
+    return JobOut.from_domain(await svc.cancel(job_id), sign=queries.sign_image)
 
 
 def sse_frame(out: ProgressEventOut) -> str:

@@ -5,16 +5,19 @@ import pytest
 from app.features.jobs.domain import (
     IDEMPOTENCY_DIFFERENT_REQUEST,
     IDEMPOTENCY_EXPIRED,
+    RUN_HARD_LIMIT_S,
     EventType,
     IdempotencyConflict,
     InvalidJobTransition,
     Job,
+    JobCanceled,
     JobError,
     JobType,
     ProgressEvent,
     request_fingerprint,
 )
 from app.features.jobs.state_machine import JobStatus
+from app.shared.errors import DomainError
 
 NOW = datetime(2026, 5, 6, 7, 8, 9, 123456, tzinfo=UTC)
 LATER = NOW + timedelta(seconds=30)
@@ -263,3 +266,14 @@ def test_ensure_replay_of_expired_job_conflicts() -> None:
     with pytest.raises(IdempotencyConflict) as exc:
         job.ensure_replay_of("abc", now=job.expires_at)
     assert exc.value.message == IDEMPOTENCY_EXPIRED
+
+
+def test_run_hard_limits() -> None:
+    assert RUN_HARD_LIMIT_S[JobType.VECTOR] == 180
+    assert RUN_HARD_LIMIT_S[JobType.SKETCH] == 600
+
+
+def test_job_canceled_is_not_a_domain_error() -> None:
+    exc = JobCanceled(JOB_ID)
+    assert not isinstance(exc, DomainError)
+    assert exc.job_id == JOB_ID

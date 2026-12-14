@@ -1,4 +1,5 @@
 import contextlib
+import dataclasses
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -13,9 +14,13 @@ from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.features.jobs.adapters.celery_queue import CeleryJobQueue
+from app.features.jobs.adapters.redis_cancel_flags import RedisCancelFlags
 from app.features.jobs.adapters.redis_progress_bus import RedisProgressBus
 from app.features.jobs.adapters.sql_repository import SqlJobsUnitOfWork
-from app.features.jobs.service import SSE_HEARTBEAT_S, JobEventsService, JobQueryService
+from app.features.jobs.service import SSE_HEARTBEAT_S, JobCancelService, JobEventsService, JobQueryService
+from app.features.jobs.stopping import JobStopNotifier
+from app.features.maintenance.adapters.sql_retention import SqlRetentionUnitOfWork
+from app.features.maintenance.service import RetentionCleaner, StuckJobSweeper
 from app.features.meta.adapters.checks import (
     DatabaseCheck,
     LocalStorageCheck,
@@ -36,6 +41,7 @@ from app.features.sketch_jobs.adapters.fake import FakeSketchGenerator
 from app.features.sketch_jobs.adapters.gemini import GeminiSketchGenerator
 from app.features.sketch_jobs.adapters.redis_budget import RedisAiBudget
 from app.features.sketch_jobs.adapters.sql_repository import SqlAiUsageRepository, SqlSketchUnitOfWork
+from app.features.sketch_jobs.budget_release import SketchBudgetRelease
 from app.features.sketch_jobs.domain import (
     ALL_GARMENTS,
     ALL_STYLES,
@@ -335,6 +341,25 @@ def get_job_query_service(request: Request) -> JobQueryService:
     )
 
 
+def _stop_notifier(settings: Settings, redis: Redis) -> JobStopNotifier:
+    return JobStopNotifier(
+        RedisCancelFlags(redis),
+        RedisProgressBus(redis),
+        [SketchBudgetRelease(_make_budget(settings, redis))],
+    )
+
+
+def get_job_cancel_service(request: Request) -> JobCancelService:
+    resources: Resources = request.app.state.resources
+    settings: Settings = request.app.state.settings
+    return JobCancelService(
+        uow=partial(SqlJobsUnitOfWork, resources.session_factory),
+        queue=CeleryJobQueue(resources.celery),
+        notifier=_stop_notifier(settings, resources.redis),
+        clock=SystemClock(),
+    )
+
+
 def get_job_events_service(request: Request) -> JobEventsService:
     resources: Resources = request.app.state.resources
     return JobEventsService(
@@ -372,6 +397,7 @@ async def run_vector_job(job_id: str) -> None:
             storage=storage,
             vectorizer=Sketch2VectorCli(settings.vectorizer_script),
             exporters=default_registry(),
+            flags=RedisCancelFlags(redis),
         )
         await runner.run(job_id)
 
@@ -467,3 +493,19 @@ async def rollup_ai_usage() -> list[str]:
         )
         days = await rollup.run()
     return [d.isoformat() for d in days]
+
+
+async def sweep_stuck_jobs() -> list[str]:
+    settings = get_settings()
+    async with _worker_scope(settings) as (session_factory, _storage, redis):
+        sweeper = StuckJobSweeper(
+            partial(SqlJobsUnitOfWork, session_factory), _stop_notifier(settings, redis), SystemClock()
+        )
+        return await sweeper.run()
+
+
+async def cleanup_expired() -> dict[str, int]:
+    settings = get_settings()
+    async with _worker_scope(settings) as (session_factory, storage, _redis):
+        cleaner = RetentionCleaner(partial(SqlRetentionUnitOfWork, session_factory), storage, SystemClock())
+        return dataclasses.asdict(await cleaner.run())

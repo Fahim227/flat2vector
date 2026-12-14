@@ -58,6 +58,14 @@ class Settings(BaseSettings):
     rate_limit_reads_per_minute: int = Field(
         120, ge=1, description="Job/upload/option reads per client IP per minute"
     )
+    celery_visibility_timeout_s: int = Field(
+        210,
+        ge=1,
+        description=(
+            "Seconds before a task held by a dead worker is redelivered; "
+            "must exceed the longest task (vector: 180 s)"
+        ),
+    )
 
     @field_validator("database_url")
     @classmethod

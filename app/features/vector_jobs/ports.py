@@ -15,7 +15,10 @@ class Vectorizer(Protocol):
     async def vectorize(
         self, image: bytes, extension: str, options: VectorOptions, on_progress: ProgressCallback
     ) -> VectorOutput:
-        """Raises only VectorizeFailed or VectorizeTimeout and enforces its own timeout."""
+        """Raises VectorizeFailed or VectorizeTimeout and enforces its own timeout.
+
+        An exception raised by on_progress propagates unchanged, after the subprocess is killed.
+        """
         ...
 
 

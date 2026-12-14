@@ -8,9 +8,10 @@ from botocore.config import Config
 
 from app.shared.config import Settings
 from app.shared.storage.client import create_s3_client
+from app.shared.storage.lifecycle import LIFECYCLE_RULE_ID, apply_expiry_rule, read_expiry_days
 from app.shared.storage.r2 import R2Storage
 from tests.conftest import MINIO_ACCESS_KEY, MINIO_SECRET_KEY, TEST_IP_SECRET
-from tests.shared.storage_contract import check_storage_contract
+from tests.shared.storage_contract import check_delete_prefix_contract, check_storage_contract
 
 pytestmark = pytest.mark.integration
 
@@ -78,3 +79,27 @@ async def test_download_name_sets_content_disposition(storage: R2Storage) -> Non
     disposition, content_type = await asyncio.to_thread(fetch_headers)
     assert disposition == 'attachment; filename="job_abc.svg"'
     assert content_type == "image/svg+xml"
+
+
+async def test_satisfies_delete_prefix_contract(storage: R2Storage) -> None:
+    await check_delete_prefix_contract(storage)
+
+
+async def test_delete_prefix_pages_through_more_than_a_thousand_keys(storage: R2Storage) -> None:
+    for i in range(1005):
+        storage._client.put_object(Bucket=BUCKET, Key=f"many/{i:04d}", Body=b"x")
+    assert await storage.delete_prefix("many/") == 1005
+    assert await storage.delete_prefix("many/") == 0
+
+
+def test_lifecycle_rule_roundtrip(storage: R2Storage) -> None:
+    client = storage._client
+    assert read_expiry_days(client, BUCKET) is None  # fresh bucket
+    apply_expiry_rule(client, BUCKET)
+    assert read_expiry_days(client, BUCKET) == 2
+    apply_expiry_rule(client, BUCKET)  # applying twice is fine
+    assert read_expiry_days(client, BUCKET) == 2
+    apply_expiry_rule(client, BUCKET, days=3)
+    assert read_expiry_days(client, BUCKET) == 3
+    rules = client.get_bucket_lifecycle_configuration(Bucket=BUCKET)["Rules"]
+    assert [r["ID"] for r in rules] == [LIFECYCLE_RULE_ID]

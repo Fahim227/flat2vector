@@ -186,7 +186,10 @@ class SketchJobRunner:
         async with self._uow() as uow:
             job = await uow.jobs.get(job_id, for_update=True)
             if job is None or job.status is not JobStatus.RUNNING:
-                # The stored PNG is left for the B7 cleanup.
+                try:
+                    await self._storage.delete_prefix(option.storage_key)
+                except Exception:
+                    log.warning("sketch_orphan_delete_failed", exc_info=True)
                 return StyleOutcome(style, ok=False, error=JOB_NOT_RUNNING, calls=attempt)
             await uow.options.add(option)
             job.report(_STAGE, next_progress(job.progress, state.n_styles))

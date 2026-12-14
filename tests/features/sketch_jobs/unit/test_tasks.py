@@ -166,10 +166,8 @@ def test_rollup_task_options_and_beat_schedule(monkeypatch: pytest.MonkeyPatch, 
     tasks.rollup_ai_usage()
     assert called == [True]
     schedule = create_celery(test_settings).conf.beat_schedule
-    assert schedule == {
-        "ai-usage-rollup": {
-            "task": "maintenance.ai_usage_rollup",
-            "schedule": 3600.0,
-            "options": {"queue": "maintenance"},
-        }
+    assert schedule["ai-usage-rollup"] == {
+        "task": "maintenance.ai_usage_rollup",
+        "schedule": 3600.0,
+        "options": {"queue": "maintenance"},
     }

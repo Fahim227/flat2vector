@@ -20,4 +20,13 @@ class CeleryJobQueue:
             raise ValueError(f"No queue for job type {job.type.value}")
         name, queue = route
         rid = request_id.get()
-        self._celery.send_task(name, args=[job.id], queue=queue, headers={"request_id": rid} if rid else None)
+        self._celery.send_task(
+            name,
+            args=[job.id],
+            queue=queue,
+            task_id=job.id,  # the job id is the Celery task id, so a cancel can revoke it
+            headers={"request_id": rid} if rid else None,
+        )
+
+    def revoke(self, job: Job) -> None:
+        self._celery.control.revoke(job.id)

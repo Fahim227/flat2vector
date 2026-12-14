@@ -270,3 +270,16 @@ def test_negative_cost_is_rejected(env: Callable[..., None]) -> None:
     env(DATABASE_URL=DB, REDIS_URL=REDIS, AI_COST_PER_IMAGE_USD="-1", **BASE)
     with pytest.raises(ConfigError, match="AI_COST_PER_IMAGE_USD"):
         load_settings()
+
+
+def test_celery_visibility_timeout_default_and_env(env: Callable[..., None]) -> None:
+    env(DATABASE_URL=DB, REDIS_URL=REDIS, **BASE)
+    assert load_settings().celery_visibility_timeout_s == 210
+    env(DATABASE_URL=DB, REDIS_URL=REDIS, CELERY_VISIBILITY_TIMEOUT_S="5", **BASE)
+    assert load_settings().celery_visibility_timeout_s == 5
+
+
+def test_zero_celery_visibility_timeout_is_rejected(env: Callable[..., None]) -> None:
+    env(DATABASE_URL=DB, REDIS_URL=REDIS, CELERY_VISIBILITY_TIMEOUT_S="0", **BASE)
+    with pytest.raises(ConfigError, match="CELERY_VISIBILITY_TIMEOUT_S"):
+        load_settings()

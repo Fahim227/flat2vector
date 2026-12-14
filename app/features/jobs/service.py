@@ -1,11 +1,13 @@
+import asyncio
 import re
 from collections.abc import AsyncGenerator, Callable
 
 import structlog
 
-from app.features.jobs.domain import JOB_ID_RE, Job, ProgressEvent
-from app.features.jobs.ports import JobsUnitOfWork, ProgressBus, ProgressBusUnavailable
+from app.features.jobs.domain import CANCEL_NOT_ALLOWED, JOB_ID_RE, Job, ProgressEvent
+from app.features.jobs.ports import JobQueue, JobsUnitOfWork, ProgressBus, ProgressBusUnavailable
 from app.features.jobs.state_machine import JobStatus
+from app.features.jobs.stopping import JobStopNotifier
 from app.shared.errors import InvalidState, NotFound
 from app.shared.ports import Clock, UrlSigner
 
@@ -43,6 +45,44 @@ class JobQueryService:
         if key is None:
             raise NotFound("File not found")
         return self._signer.signed_url(key, download_name=f"{job.id}.{fmt}")
+
+
+class JobCancelService:
+    def __init__(
+        self,
+        uow: Callable[[], JobsUnitOfWork],
+        queue: JobQueue,
+        notifier: JobStopNotifier,
+        clock: Clock,
+    ) -> None:
+        self._uow = uow
+        self._queue = queue
+        self._notifier = notifier
+        self._clock = clock
+
+    async def cancel(self, job_id: str) -> Job:
+        if not JOB_ID_RE.fullmatch(job_id):
+            raise NotFound("Job not found")
+        async with self._uow() as uow:
+            job = await uow.jobs.get(job_id, for_update=True)
+            now = self._clock.now()
+            if job is None or job.is_expired(now):
+                raise NotFound("Job not found")
+            if job.status.is_terminal:
+                raise InvalidState(CANCEL_NOT_ALLOWED)
+            was_running = job.status is JobStatus.RUNNING
+            from_status = job.status.value
+            job.transition_to(JobStatus.CANCELED, now=now)
+            await uow.jobs.save(job)
+            await uow.commit()
+        log.info("job_canceled", job_id=job.id, from_status=from_status)
+        if not was_running:
+            try:
+                await asyncio.to_thread(self._queue.revoke, job)
+            except Exception:
+                log.warning("job_revoke_failed", exc_info=True)
+        await self._notifier.stopped(job, was_running=was_running)
+        return job
 
 
 class JobEventsService:

@@ -31,7 +31,13 @@ def test_routes_vector_job_with_request_id() -> None:
     finally:
         request_id.reset(token)
     assert celery.sent == [
-        {"name": "vector.run", "args": [JOB_ID], "queue": "vector", "headers": {"request_id": "req-123"}}
+        {
+            "name": "vector.run",
+            "args": [JOB_ID],
+            "queue": "vector",
+            "task_id": JOB_ID,
+            "headers": {"request_id": "req-123"},
+        }
     ]
 
 
@@ -49,7 +55,13 @@ def test_routes_sketch_job_to_the_ai_queue() -> None:
     finally:
         request_id.reset(token)
     assert celery.sent == [
-        {"name": "sketch.run", "args": [JOB_ID], "queue": "ai", "headers": {"request_id": "req-9"}}
+        {
+            "name": "sketch.run",
+            "args": [JOB_ID],
+            "queue": "ai",
+            "task_id": JOB_ID,
+            "headers": {"request_id": "req-9"},
+        }
     ]
 
 
@@ -57,3 +69,9 @@ def test_unrouted_type_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(celery_queue, "_ROUTES", {})
     with pytest.raises(ValueError, match="sketch"):
         CeleryJobQueue(FakeCelery()).enqueue(_job(JobType.SKETCH))  # type: ignore[arg-type]
+
+
+def test_revoke_broadcasts_the_job_id_as_the_task_id() -> None:
+    celery = FakeCelery()
+    CeleryJobQueue(celery).revoke(_job())  # type: ignore[arg-type]
+    assert celery.control.revoked == [JOB_ID]

@@ -218,3 +218,47 @@ async def test_concurrent_commits_of_one_key_yield_exactly_one_duplicate_error(
 
     results = await asyncio.gather(attempt(), attempt())
     assert sorted(results) == [False, True]
+
+
+async def test_lock_running_started_before_filters_orders_and_limits(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    upload = await _upload(session_factory)
+    cutoff = NOW + timedelta(minutes=10)
+    jobs: dict[str, Job] = {}
+    async with SqlJobsUnitOfWork(session_factory) as uow:
+        for name, status, job_type, started in (
+            ("old", JobStatus.RUNNING, JobType.VECTOR, cutoff - timedelta(minutes=5)),
+            ("oldest", JobStatus.RUNNING, JobType.VECTOR, cutoff - timedelta(minutes=9)),
+            ("edge", JobStatus.RUNNING, JobType.VECTOR, cutoff),
+            ("queued", JobStatus.QUEUED, JobType.VECTOR, None),
+            ("sketch", JobStatus.RUNNING, JobType.SKETCH, cutoff - timedelta(minutes=5)),
+        ):
+            job = _job(upload)
+            job.type, job.status, job.started_at = job_type, status, started
+            jobs[name] = job
+            await uow.jobs.add(job)
+        await uow.commit()
+    async with SqlJobsUnitOfWork(session_factory) as uow:
+        found = await uow.jobs.lock_running_started_before(JobType.VECTOR, cutoff, 10)
+        assert [j.id for j in found] == [jobs["oldest"].id, jobs["old"].id]
+        limited = await uow.jobs.lock_running_started_before(JobType.VECTOR, cutoff, 1)
+        assert [j.id for j in limited] == [jobs["oldest"].id]
+
+
+async def test_lock_running_started_before_skips_rows_locked_elsewhere(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    upload = await _upload(session_factory)
+    cutoff = NOW + timedelta(minutes=10)
+    job = _job(upload)
+    job.status, job.started_at = JobStatus.RUNNING, cutoff - timedelta(minutes=1)
+    async with SqlJobsUnitOfWork(session_factory) as uow:
+        await uow.jobs.add(job)
+        await uow.commit()
+    async with SqlJobsUnitOfWork(session_factory) as holder:
+        assert await holder.jobs.get(job.id, for_update=True) is not None
+        async with SqlJobsUnitOfWork(session_factory) as other:
+            async with asyncio.timeout(5):  # would hang on a plain FOR UPDATE
+                found = await other.jobs.lock_running_started_before(JobType.VECTOR, cutoff, 10)
+            assert job.id not in [j.id for j in found]

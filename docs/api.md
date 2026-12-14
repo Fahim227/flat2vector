@@ -4,7 +4,7 @@ What the API does **today**, as built. `docs/design.md` describes the target des
 
 - **Base URL (local):** `http://localhost:8000`
 - **Interactive docs:** `http://localhost:8000/docs` (Swagger), schema at `/openapi.json`
-- **Last updated:** slice B6 (tag `b6`)
+- **Last updated:** slice B7 (tag `b7`)
 
 | Method | Path | Purpose | Since |
 | --- | --- | --- | --- |
@@ -19,6 +19,7 @@ What the API does **today**, as built. `docs/design.md` describes the target des
 | GET | `/v1/jobs/{job_id}` | Poll a job's status and result | B2 |
 | GET | `/v1/jobs/{job_id}/files/{format}` | Download a finished job's file | B2 |
 | GET | `/v1/jobs/{job_id}/events` | Live job progress (Server-Sent Events) | B3 |
+| POST | `/v1/jobs/{job_id}/cancel` | Cancel a queued or running job | B7 |
 
 ## Conventions
 
@@ -43,7 +44,7 @@ What the API does **today**, as built. `docs/design.md` describes the target des
 | --- | --- | --- |
 | 400 | `invalid_image` | Empty file, file can't be decoded, wrong dimensions, too many pixels |
 | 404 | `not_found` | Unknown or expired resource |
-| 409 | `invalid_state` | Files requested before the job succeeded |
+| 409 | `invalid_state` | Files requested before the job succeeded, or cancel of a job that already finished |
 | 409 | `idempotency_conflict` | An `Idempotency-Key` was reused with a different request, on the other job endpoint, or after its job expired |
 | 413 | `file_too_large` | File over 20 MB, or request body over 21 MB |
 | 415 | `unsupported_media_type` | File bytes are not JPG or PNG |
@@ -63,7 +64,7 @@ What the API does **today**, as built. `docs/design.md` describes the target des
 | uploads | `POST /v1/uploads` | 30 per hour | `RATE_LIMIT_UPLOADS_PER_HOUR` |
 | sketch jobs | `POST /v1/sketch-jobs` | 5 per day | `RATE_LIMIT_SKETCH_JOBS_PER_DAY` |
 | vector jobs | `POST /v1/vector-jobs` | 30 per hour | `RATE_LIMIT_VECTOR_JOBS_PER_HOUR` |
-| reads | `GET /v1/jobs/{id}`, `/v1/jobs/{id}/events`, `/v1/jobs/{id}/files/{format}`, `/v1/uploads/{id}`, `/v1/sketch-options/{id}` | 120 per minute (shared) | `RATE_LIMIT_READS_PER_MINUTE` |
+| reads | `GET /v1/jobs/{id}`, `/v1/jobs/{id}/events`, `/v1/jobs/{id}/files/{format}`, `POST /v1/jobs/{id}/cancel`, `/v1/uploads/{id}`, `/v1/sketch-options/{id}` | 120 per minute (shared) | `RATE_LIMIT_READS_PER_MINUTE` |
 
 `/healthz`, `/readyz` and `/v1/config` are not limited. Every response to a request that was checked against a limit (any status) carries `RateLimit-Limit` (the limit) and `RateLimit-Remaining` (what is left after this request). A `404` after the limit check still counts as a request. If the limit store (Redis) is down the API lets the request through and sends no `RateLimit-*` headers.
 
@@ -198,7 +199,7 @@ A vector conversion runs the project's `sketch2vector_v3.py`; a sketch job asks 
 | `running` | A worker is converting | `succeeded`, `failed`, `canceled`, `queued` (worker lost, retried once) |
 | `succeeded` | Done; `result.files` lists the downloads | — (terminal) |
 | `failed` | Done; `error` says why | — (terminal) |
-| `canceled` | Stopped (no cancel endpoint yet) | — (terminal) |
+| `canceled` | Stopped by `POST /v1/jobs/{job_id}/cancel` | — (terminal) |
 
 **Progress.** A job reports a `stage` and a `progress` (0–100). The stage list for vector jobs is in the events section below. `GET /v1/jobs/{job_id}` shows the latest stage and progress saved to the database (saved at most once a second while running); the events stream is the live view.
 
@@ -221,9 +222,10 @@ A vector conversion runs the project's `sketch2vector_v3.py`; a sketch job asks 
 | `ai_request_rejected` | Sketch job: the AI service rejected the request (bad key, bad request); not retried |
 | `sketch_failed` | Sketch job: every style failed, for different reasons |
 | `worker_lost` | The worker died twice while running this job |
+| `worker_timeout` | The job ran longer than its limit (vector 3 min, sketch 10 min) plus a minute, usually because its worker died |
 | `internal_error` | Any other unexpected error (details only in the logs) |
 
-**Expiry.** A job and its files expire `FILE_TTL_HOURS` (default 24 h) after it was created; after that every job endpoint returns `404`.
+**Expiry.** A job and its files expire `FILE_TTL_HOURS` (default 24 h) after it was created; after that every job endpoint returns `404`. An hourly cleanup deletes expired jobs together with their files, and expired uploads once no job uses them any more (an upload that a job created late in its life can therefore outlive its own expiry by up to a day, though it already answers `404`). A bucket rule deletes any object older than 2 days as a backstop. On a real run with `FILE_TTL_HOURS=0`, `maintenance.cleanup` removed the upload's database row and its `uploads/{id}/` files, and `GET /v1/uploads/{id}` kept answering `404 not_found`.
 
 ## POST /v1/sketch-jobs
 
@@ -698,6 +700,71 @@ Line accuracy (F1): 99.9%
 > docker compose exec -T api python -c "import sys,urllib.request as u; sys.stdout.buffer.write(u.urlopen(sys.argv[1]).read())" "$LOC" > out.svg
 > ```
 
+## POST /v1/jobs/{job_id}/cancel
+
+Stops a job that is `queued` or `running`. No request body. Returns **202** with the job, now `status: "canceled"` (the same shape as `GET /v1/jobs/{job_id}`, with `finished_at` set, `result` and `error` `null`).
+
+- **Queued:** the job never starts. If its message still reaches a worker, the worker sees a finished job and does nothing.
+- **Running, vector job:** the conversion is stopped at its next stage (within about a second of the next progress line), the vectoriser process is killed and nothing is kept: `results/{job_id}/` is deleted. No `completed` event is sent.
+- **Running, sketch job:** styles already being drawn are not interrupted, but their images are discarded when they come back; the sketches stored before the cancel stay readable through `GET /v1/sketch-options/{option_id}` until the job expires.
+- **AI budget (sketch jobs):** a job canceled while `queued` releases the whole hold; one canceled while `running` is charged the full reservation (calls already in flight may still be billed).
+- The events stream of the job ends with a `canceled` event.
+
+Real `202` (a vector job still queued, local Docker, `pant.jpeg`):
+
+```http
+HTTP/1.1 202 Accepted
+date: Mon, 14 Dec 2026 16:34:10 GMT
+server: uvicorn
+content-length: 255
+content-type: application/json
+ratelimit-limit: 120
+ratelimit-remaining: 119
+vary: Origin
+x-request-id: req_EBNywKCP9sLp9bzUj8SCeV
+
+{"id":"job_EJa1mSLt3TkOAANJzLuBcJ","events_url":"/v1/jobs/job_EJa1mSLt3TkOAANJzLuBcJ/events","type":"vector","status":"canceled","stage":null,"progress":0,"created_at":"2026-12-14T16:34:11Z","finished_at":"2026-12-14T16:34:11Z","result":null,"error":null}
+```
+
+Canceling a job that is running (the job was killed at the `ink` stage; the stream afterwards):
+
+```
+JOB job_0hXUFW2yUKz50W5sCEnpw6
+SEEN data: {"seq":3,"type":"progress","status":"running","stage":"centre_lines","progress":15,"message":"Centre lines","job_url":"/v1/jobs/job_0hXUFW2yUKz50W5sCEnpw6"}
+202 {"id":"job_0hXUFW2yUKz50W5sCEnpw6","events_url":"/v1/jobs/job_0hXUFW2yUKz50W5sCEnpw6/events","type":"vector","status":"canceled","stage":"ink","progress":5,"created_at":"2026-12-14T16:35:16Z","finished_at":"2026-12-14T16:35:17Z","result":null,"error":null}
+id: 4
+event: canceled
+data: {"seq":4,"type":"canceled","status":"canceled","stage":"ink","progress":5,"message":null,"job_url":"/v1/jobs/job_0hXUFW2yUKz50W5sCEnpw6"}
+```
+
+**Errors**
+- **409** `invalid_state` — the job already finished (`succeeded`, `failed` or `canceled`), including a second cancel:
+
+```http
+HTTP/1.1 409 Conflict
+date: Mon, 14 Dec 2026 16:34:11 GMT
+server: uvicorn
+content-length: 214
+content-type: application/problem+json
+ratelimit-limit: 120
+ratelimit-remaining: 118
+vary: Origin
+x-request-id: req_FsgRS9MIO7w7Wdpj4x0HrI
+
+{"type":"https://flat2vector.app/errors/invalid_state","title":"Invalid state","status":409,"code":"invalid_state","detail":"Only a queued or running job can be canceled.","request_id":"req_FsgRS9MIO7w7Wdpj4x0HrI"}
+```
+
+- **404** `not_found` — unknown, malformed or expired job id.
+- **429** `rate_limited` — counts against the shared `reads` limit (120 a minute).
+
+**A job that got stuck.** If a worker dies and the job is not picked up again, a sweep that runs every 5 minutes fails any job that has been `running` longer than its limit (vector 3 min, sketch 10 min) plus one minute. The job then reads (real answer, with the job forced into a stuck state in the database):
+
+```json
+{"id":"job_hsPmf8St35nl2XNVST50lP","events_url":"/v1/jobs/job_hsPmf8St35nl2XNVST50lP/events","type":"vector","status":"failed","stage":null,"progress":0,"created_at":"2026-12-14T16:36:20Z","finished_at":"2026-12-14T16:36:22Z","result":null,"error":{"code":"worker_timeout","detail":"The job took too long and was stopped."}}
+```
+
+and its events stream ends with `event: failed` and `"message":"The job took too long and was stopped."`.
+
 ## GET /v1/jobs/{job_id}/events
 
 Live progress of a job as **Server-Sent Events** (`text/event-stream`). It works for any job, in any state. The stream ends by itself after the last event, so a client that is not an `EventSource` can simply read until the connection closes.
@@ -755,7 +822,7 @@ After the `completed` event the server closes the connection.
 | `progress` | The job is queued or running; `stage` and `progress` moved | no |
 | `completed` | The job succeeded; download from `result.files` on the job | yes |
 | `failed` | The job failed; `message` is the error detail (`GET /v1/jobs/{job_id}` has the error `code`) | yes |
-| `canceled` | The job was canceled (no cancel endpoint yet) | yes |
+| `canceled` | The job was canceled with `POST /v1/jobs/{job_id}/cancel` (`message` is `null`) | yes |
 
 **`data` fields** (single-line JSON)
 
@@ -918,3 +985,4 @@ curl -s localhost:8000/v1/config
 | B4 | `options` on `POST /v1/vector-jobs`, formats `pdf`, `eps`, `png`, `zip` on the files endpoint, `GET /v1/config`, `result.garments`, `result.layers`, `result.accuracy`; job error codes `export_failed`, `unsupported_format`. Deviations from `docs/design.md`: `outer_line_fill` is not supported (the script has no switch for it, so sending it is a `422`); `accuracy` is `{line_f1}` read from the script's `--report` (`null` if the report line is missing); `layers` is a list of `{name, paths}` in a fixed order with empty layers left out, and `garments` is a separate field; the `done` / 100 progress event is replaced by `exporting` / 90 (`done` now only comes with `completed`); the ZIP layout is flat plus `README.txt`; PNG is capped at 4096 px on the longest side; `/v1/config` only has the vector options (no limits, garment types or styles yet) |
 | B5 | `POST /v1/sketch-jobs`, `GET /v1/sketch-options/{option_id}`, sketch results on `GET /v1/jobs/{job_id}`, `source.type: "sketch_option"` on `POST /v1/vector-jobs`, `sketch_jobs` block on `GET /v1/config`; job error codes `ai_refused`, `ai_unavailable`, `ai_timeout`, `ai_request_rejected`, `sketch_failed`. **The sketch prompt (`app/features/sketch_jobs/prompts/technical_flat_v1.txt`) is a DRAFT written for this slice, not the project owner's own prompt text; it must be replaced before the sketches are judged.** The examples in this file come from the built-in fake generator because no Gemini key was configured (nothing here was produced by Gemini). Deviations from `docs/design.md`: `POST /v1/sketch-jobs` answers `503 ai_disabled` unless `AI_ENABLED=true` (off by default: there is no rate limit or AI budget until B6); `generating` is the only sketch stage (no `reading_image` / `finalizing`); `failed_styles` is a list of style names, with the per-style reason only in the logs; an AI request rejected by Gemini (bad key or request) is `ai_request_rejected` and is not retried; when every style fails with different reasons the job code is `sketch_failed`; the photo sent to Gemini is downscaled to 2048 px; `/v1/config` gains `sketch_jobs` (`enabled`, styles and garment types) |
 | B6 | Per-IP rate limits (`429 rate_limited` with `Retry-After`; `RateLimit-Limit` / `RateLimit-Remaining` on every limited response), a daily AI budget (`503 ai_budget_exhausted` with `Retry-After`) and the `Idempotency-Key` header on `POST /v1/sketch-jobs` and `POST /v1/vector-jobs` (`409 idempotency_conflict`). Deviations from `docs/design.md` and the build guide: `AI_ENABLED` now defaults to `true` (with no Gemini key the worker keeps drawing fake sketches; production needs a key or `AI_ENABLED=false`); the budget is counted in generated images at `AI_COST_PER_IMAGE_USD` (also with the fake generator), reserved per requested style and settled when the job ends, instead of calls; `Retry-After` is also sent with `ai_budget_exhausted`; the `reads` limit covers every resource `GET` (`/v1/jobs/{id}`, `/events`, `/files/{format}`, `/v1/uploads/{id}`, `/v1/sketch-options/{id}`), not only the job list and events; the rate limiter fails open when Redis is down, the AI budget fails closed (`503 service_unavailable`); a reservation is only released when the job finishes, so a lost worker keeps its hold until the day ends; `ai_usage_daily` is filled hourly by a `beat` service (`maintenance.ai_usage_rollup`); no `RateLimit-Reset` / `RateLimit-Policy` headers. The examples in this file come from the built-in fake generator (no Gemini key was configured) |
+| B7 | `POST /v1/jobs/{job_id}/cancel`, the `canceled` event, the `worker_timeout` job error, an hourly cleanup of expired jobs, uploads and files, and a bucket expiry rule (`scripts/apply_lifecycle.py`). Deviations from `docs/design.md` and the build guide: cancel shares the `reads` limit and answers `202` with the job; the Celery task id is the job id (no new column); `worker_timeout` limits are vector 180 s and sketch 600 s plus 60 s; `CELERY_VISIBILITY_TIMEOUT_S` (default 210 s) means a job whose worker crashed is retried after about 3.5 minutes; an upload is kept while any job still references it; the budget is charged in full when a running sketch job is canceled or swept; the examples come from the built-in fake generator and test images |

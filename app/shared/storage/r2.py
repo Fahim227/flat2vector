@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 
 from botocore.exceptions import ClientError
 
-from app.shared.ports import ObjectNotFound
+from app.shared.ports import ObjectDeleteFailed, ObjectNotFound, validate_prefix
 
 if TYPE_CHECKING:
     from mypy_boto3_s3 import S3Client
@@ -36,6 +36,27 @@ class R2Storage:
     def _get(self, key: str) -> bytes:
         response = self._client.get_object(Bucket=self._bucket, Key=key)
         return response["Body"].read()
+
+    async def delete_prefix(self, prefix: str) -> int:
+        validate_prefix(prefix)
+        return await asyncio.to_thread(self._delete_prefix, prefix)
+
+    def _delete_prefix(self, prefix: str) -> int:
+        total = 0
+        paginator = self._client.get_paginator("list_objects_v2")
+        for page in paginator.paginate(Bucket=self._bucket, Prefix=prefix):
+            contents = page.get("Contents")
+            if not contents:
+                continue
+            response = self._client.delete_objects(
+                Bucket=self._bucket,
+                Delete={"Objects": [{"Key": item["Key"]} for item in contents], "Quiet": True},
+            )
+            errors = response.get("Errors")
+            if errors:
+                raise ObjectDeleteFailed(f"{len(errors)} objects not deleted under {prefix}")
+            total += len(contents)
+        return total
 
     def signed_url(self, key: str, ttl_seconds: int = 900, *, download_name: str | None = None) -> str:
         params = {"Bucket": self._bucket, "Key": key}

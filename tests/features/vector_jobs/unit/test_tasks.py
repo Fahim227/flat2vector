@@ -1,7 +1,8 @@
 import pytest
 
 from app import container
-from app.features.vector_jobs.tasks import run_vector_job
+from app.features.jobs.domain import RUN_HARD_LIMIT_S, JobType
+from app.features.vector_jobs.tasks import VECTOR_TIME_LIMIT_S, run_vector_job
 
 
 def test_task_options() -> None:
@@ -23,3 +24,7 @@ def test_calls_container(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(container, "run_vector_job", fake)
     run_vector_job("job_x")
     assert seen == ["job_x"]
+
+
+def test_time_limit_comes_from_the_shared_hard_limit() -> None:
+    assert VECTOR_TIME_LIMIT_S == RUN_HARD_LIMIT_S[JobType.VECTOR] == 180

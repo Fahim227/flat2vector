@@ -192,5 +192,9 @@ class SourceUnavailable(DomainError):
     status = 404
 
 
+def result_prefix(job_id: str) -> str:
+    return f"results/{job_id}/"
+
+
 def result_key(job_id: str, fmt: str) -> str:
-    return f"results/{job_id}/vector.{fmt}"
+    return f"{result_prefix(job_id)}vector.{fmt}"

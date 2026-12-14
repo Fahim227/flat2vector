@@ -5,14 +5,18 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from app.container import get_job_query_service
+from app.container import get_job_cancel_service, get_job_events_service, get_job_query_service
 from app.features.jobs.domain import Job, JobError, JobType
-from app.features.jobs.service import JobQueryService
+from app.features.jobs.service import JobCancelService, JobEventsService, JobQueryService
 from app.features.jobs.state_machine import JobStatus
+from app.features.jobs.stopping import JobStopNotifier
 from app.main import create_app
 from app.shared.config import Settings
 from tests.fakes import (
+    FakeCancelFlags,
     FakeClock,
+    FakeJobQueue,
+    FakeProgressBus,
     FakeRateLimiter,
     InMemoryStorage,
     JobStore,
@@ -84,8 +88,19 @@ class Env:
             self.store.jobs[JOB_ID] = _job(status, legacy, sketch)
         self.clock = FakeClock(NOW)
         self.service = JobQueryService(fake_jobs_uow_factory(self.store), InMemoryStorage(), self.clock)
+        self.queue = FakeJobQueue(self.store)
+        self.bus = FakeProgressBus()
+        self.cancel_service = JobCancelService(
+            fake_jobs_uow_factory(self.store),
+            self.queue,
+            JobStopNotifier(FakeCancelFlags(), self.bus),
+            self.clock,
+        )
+        self.events_service = JobEventsService(self.service, self.bus, heartbeat_s=15.0)
         self.app: FastAPI = create_app(test_settings)
         self.app.dependency_overrides[get_job_query_service] = lambda: self.service
+        self.app.dependency_overrides[get_job_cancel_service] = lambda: self.cancel_service
+        self.app.dependency_overrides[get_job_events_service] = lambda: self.events_service
         override_limits(self.app, FakeRateLimiter(limit=limit))
 
 
@@ -299,3 +314,74 @@ async def test_second_read_is_429_when_limit_is_one(
     assert body["code"] == "rate_limited"
     assert body["detail"] == "You can make 1 requests a minute. Try again in 1 min."
     assert r.headers["retry-after"] == "60"
+
+
+async def test_cancel_queued_job_is_202_with_the_canceled_job(
+    make_env: Callable[..., Env], client_for: ClientFor
+) -> None:
+    env = make_env(JobStatus.QUEUED, limit=120)
+    r = await client_for(env.app).post(f"/v1/jobs/{JOB_ID}/cancel")
+    assert r.status_code == 202
+    assert r.json() == {
+        "id": JOB_ID,
+        "events_url": f"/v1/jobs/{JOB_ID}/events",
+        "type": "vector",
+        "status": "canceled",
+        "stage": None,
+        "progress": 0,
+        "created_at": "2026-01-01T12:00:00Z",
+        "finished_at": "2026-01-01T12:00:00Z",
+        "result": None,
+        "error": None,
+    }
+    assert r.headers["ratelimit-limit"] == "120"
+    assert r.headers["ratelimit-remaining"] == "119"
+    assert env.queue.revoked == [JOB_ID]
+
+
+async def test_cancel_twice_is_409(make_env: Callable[..., Env], client_for: ClientFor) -> None:
+    client = client_for(make_env(JobStatus.QUEUED).app)
+    await client.post(f"/v1/jobs/{JOB_ID}/cancel")
+    r = await client.post(f"/v1/jobs/{JOB_ID}/cancel")
+    assert r.status_code == 409
+    body = r.json()
+    assert body["type"] == "https://flat2vector.app/errors/invalid_state"
+    assert body["status"] == 409
+    assert body["code"] == "invalid_state"
+    assert body["detail"] == "Only a queued or running job can be canceled."
+    assert "request_id" in body
+
+
+async def test_cancel_succeeded_job_is_409(make_env: Callable[..., Env], client_for: ClientFor) -> None:
+    r = await client_for(make_env(JobStatus.SUCCEEDED).app).post(f"/v1/jobs/{JOB_ID}/cancel")
+    assert r.status_code == 409
+    assert r.json()["code"] == "invalid_state"
+
+
+@pytest.mark.parametrize("job_id", ["nope", "job_" + "9".zfill(22)])
+async def test_cancel_unknown_or_malformed_is_404(
+    make_env: Callable[..., Env], client_for: ClientFor, job_id: str
+) -> None:
+    r = await client_for(make_env(JobStatus.QUEUED).app).post(f"/v1/jobs/{job_id}/cancel")
+    assert r.status_code == 404
+    assert r.json()["detail"] == "Job not found"
+
+
+async def test_cancel_second_request_is_429_when_limit_is_one(
+    make_env: Callable[..., Env], client_for: ClientFor
+) -> None:
+    client = client_for(make_env(JobStatus.QUEUED, limit=1).app)
+    await client.post(f"/v1/jobs/{JOB_ID}/cancel")
+    r = await client.post(f"/v1/jobs/{JOB_ID}/cancel")
+    assert r.status_code == 429
+
+
+async def test_get_and_events_show_canceled(make_env: Callable[..., Env], client_for: ClientFor) -> None:
+    client = client_for(make_env(JobStatus.QUEUED).app)
+    await client.post(f"/v1/jobs/{JOB_ID}/cancel")
+    assert (await client.get(f"/v1/jobs/{JOB_ID}")).json()["status"] == "canceled"
+    r = await client.get(f"/v1/jobs/{JOB_ID}/events")
+    frames = [f for f in r.text.split("\n\n") if f]
+    assert frames[-1].startswith("id: 1\nevent: canceled\n")
+    assert '"status":"canceled"' in frames[-1]
+    assert '"message":null' in frames[-1]

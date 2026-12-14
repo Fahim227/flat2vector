@@ -3,10 +3,11 @@ import asyncio
 from celery import shared_task
 
 from app import container
+from app.features.jobs.domain import RUN_HARD_LIMIT_S, JobType
 from app.workers.config import QUEUE_VECTOR, TASK_VECTOR_RUN
 
 VECTOR_SOFT_TIME_LIMIT_S = 150
-VECTOR_TIME_LIMIT_S = 180
+VECTOR_TIME_LIMIT_S = RUN_HARD_LIMIT_S[JobType.VECTOR]
 
 
 @shared_task(

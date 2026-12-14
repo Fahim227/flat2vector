@@ -5,8 +5,9 @@ from types import MappingProxyType
 from typing import Any, ClassVar
 
 from app.features.jobs.domain import Job
-from app.features.jobs.ports import JobsUnitOfWork, ProgressBus, ProgressCallback
+from app.features.jobs.ports import CancelFlags, JobsUnitOfWork, ProgressBus, ProgressCallback
 from app.features.jobs.runner import JobRunner
+from app.features.jobs.stopping import CANCEL_POLL_S
 from app.features.vector_jobs.domain import (
     VECTOR_STAGE_MESSAGES,
     ExportFormat,
@@ -18,6 +19,7 @@ from app.features.vector_jobs.domain import (
     export_order,
     layer_summary,
     result_key,
+    result_prefix,
 )
 from app.features.vector_jobs.ports import ExporterLookup, SourceImageResolver, Vectorizer
 from app.shared.errors import NotFound
@@ -37,11 +39,19 @@ class VectorJobRunner(JobRunner):
         storage: ObjectStorage,
         vectorizer: Vectorizer,
         exporters: ExporterLookup,
+        flags: CancelFlags,
+        cancel_poll_s: float = CANCEL_POLL_S,
         publish_interval_s: float = 0.25,
         save_interval_s: float = 1.0,
     ) -> None:
         super().__init__(
-            uow, clock, bus, publish_interval_s=publish_interval_s, save_interval_s=save_interval_s
+            uow,
+            clock,
+            bus,
+            flags=flags,
+            cancel_poll_s=cancel_poll_s,
+            publish_interval_s=publish_interval_s,
+            save_interval_s=save_interval_s,
         )
         self._resolver = resolver
         self._storage = storage
@@ -56,6 +66,7 @@ class VectorJobRunner(JobRunner):
             raise SourceUnavailable("The source image is no longer available.") from None
         extension = PurePosixPath(source.storage_key).suffix.lstrip(".")
         options = VectorOptions.from_params(job.params.get("options"))
+        await self.checkpoint(job)
         out = await self._vectorizer.vectorize(image, extension, options, progress)
         progress("exporting", 90)
         layers = layer_summary(out.layers)
@@ -63,6 +74,7 @@ class VectorJobRunner(JobRunner):
         produced: dict[ExportFormat, bytes] = {}
         files: dict[ExportFormat, str] = {}
         for fmt in export_order(options.formats):
+            await self.checkpoint(job)
             exporter = self._exporters.get(fmt)
             data = await asyncio.to_thread(
                 exporter.export,
@@ -76,3 +88,6 @@ class VectorJobRunner(JobRunner):
             if fmt is not ExportFormat.ZIP:
                 produced[fmt] = data
         return build_result(files, out)
+
+    async def discard(self, job: Job) -> None:
+        await self._storage.delete_prefix(result_prefix(job.id))
