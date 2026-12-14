@@ -3,8 +3,8 @@
 What the API does **today**, as built. `docs/design.md` describes the target design; this file describes what is merged on `master`. It is updated in the same commit as any endpoint change.
 
 - **Base URL (local):** `http://localhost:8000`
-- **Interactive docs:** `http://localhost:8000/docs` (Swagger), schema at `/openapi.json`
-- **Last updated:** slice B7 (tag `b7`)
+- **Interactive docs:** `http://localhost:8000/docs` (Swagger), schema at `/openapi.json`. Both are **off when `ENV=production`** (404); the schema is committed as `docs/openapi.json` (regenerate with `make openapi`, a test fails when it is stale) for generating the web app's TypeScript client
+- **Last updated:** slice B8 (tag `b8`)
 
 | Method | Path | Purpose | Since |
 | --- | --- | --- | --- |
@@ -54,6 +54,20 @@ What the API does **today**, as built. `docs/design.md` describes the target des
 | 503 | `service_unavailable` | `/readyz` when a dependency is down; `POST /v1/sketch-jobs` when the AI budget store is unreachable |
 | 503 | `ai_budget_exhausted` | Today's AI budget is used up; carries `Retry-After` (seconds until 00:00 UTC) |
 | 503 | `ai_disabled` | AI sketches are turned off on this server (`AI_ENABLED`) |
+
+**Security headers.** Every response (success, error, redirect, preflight, SSE) carries `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and `Content-Security-Policy: default-src 'none'`; a header the endpoint already set is kept. Only the dev-only `/docs` and `/redoc` pages omit the CSP (Swagger UI needs scripts). A real response through Caddy (`curl -ski https://localhost/v1/config`, production settings):
+
+```
+HTTP/2 200
+content-security-policy: default-src 'none'
+content-type: application/json
+referrer-policy: no-referrer
+via: 1.1 Caddy
+x-content-type-options: nosniff
+x-request-id: req_Ch1k6s8XNPWgCJFRFi7rDx
+```
+
+**Not part of the API: `/metrics`.** Prometheus metrics are served on a separate internal port (`METRICS_PORT`, default 9100) of the API container and of each worker; that port is not published and Caddy only proxies the API port, so `/metrics` on the public host answers `404`. It is not in `docs/openapi.json`. Settings added in B8: `SENTRY_DSN` (empty = off), `METRICS_PORT`; with `ENV=production`, `CORS_ORIGINS` may not contain `*`.
 
 **CORS.** Origins from the `CORS_ORIGINS` setting; methods `GET`, `POST`; exposed headers `X-Request-Id`, `Location`, `Retry-After`, `RateLimit-Limit`, `RateLimit-Remaining`.
 
@@ -986,3 +1000,4 @@ curl -s localhost:8000/v1/config
 | B5 | `POST /v1/sketch-jobs`, `GET /v1/sketch-options/{option_id}`, sketch results on `GET /v1/jobs/{job_id}`, `source.type: "sketch_option"` on `POST /v1/vector-jobs`, `sketch_jobs` block on `GET /v1/config`; job error codes `ai_refused`, `ai_unavailable`, `ai_timeout`, `ai_request_rejected`, `sketch_failed`. **The sketch prompt (`app/features/sketch_jobs/prompts/technical_flat_v1.txt`) is a DRAFT written for this slice, not the project owner's own prompt text; it must be replaced before the sketches are judged.** The examples in this file come from the built-in fake generator because no Gemini key was configured (nothing here was produced by Gemini). Deviations from `docs/design.md`: `POST /v1/sketch-jobs` answers `503 ai_disabled` unless `AI_ENABLED=true` (off by default: there is no rate limit or AI budget until B6); `generating` is the only sketch stage (no `reading_image` / `finalizing`); `failed_styles` is a list of style names, with the per-style reason only in the logs; an AI request rejected by Gemini (bad key or request) is `ai_request_rejected` and is not retried; when every style fails with different reasons the job code is `sketch_failed`; the photo sent to Gemini is downscaled to 2048 px; `/v1/config` gains `sketch_jobs` (`enabled`, styles and garment types) |
 | B6 | Per-IP rate limits (`429 rate_limited` with `Retry-After`; `RateLimit-Limit` / `RateLimit-Remaining` on every limited response), a daily AI budget (`503 ai_budget_exhausted` with `Retry-After`) and the `Idempotency-Key` header on `POST /v1/sketch-jobs` and `POST /v1/vector-jobs` (`409 idempotency_conflict`). Deviations from `docs/design.md` and the build guide: `AI_ENABLED` now defaults to `true` (with no Gemini key the worker keeps drawing fake sketches; production needs a key or `AI_ENABLED=false`); the budget is counted in generated images at `AI_COST_PER_IMAGE_USD` (also with the fake generator), reserved per requested style and settled when the job ends, instead of calls; `Retry-After` is also sent with `ai_budget_exhausted`; the `reads` limit covers every resource `GET` (`/v1/jobs/{id}`, `/events`, `/files/{format}`, `/v1/uploads/{id}`, `/v1/sketch-options/{id}`), not only the job list and events; the rate limiter fails open when Redis is down, the AI budget fails closed (`503 service_unavailable`); a reservation is only released when the job finishes, so a lost worker keeps its hold until the day ends; `ai_usage_daily` is filled hourly by a `beat` service (`maintenance.ai_usage_rollup`); no `RateLimit-Reset` / `RateLimit-Policy` headers. The examples in this file come from the built-in fake generator (no Gemini key was configured) |
 | B7 | `POST /v1/jobs/{job_id}/cancel`, the `canceled` event, the `worker_timeout` job error, an hourly cleanup of expired jobs, uploads and files, and a bucket expiry rule (`scripts/apply_lifecycle.py`). Deviations from `docs/design.md` and the build guide: cancel shares the `reads` limit and answers `202` with the job; the Celery task id is the job id (no new column); `worker_timeout` limits are vector 180 s and sketch 600 s plus 60 s; `CELERY_VISIBILITY_TIMEOUT_S` (default 210 s) means a job whose worker crashed is retried after about 3.5 minutes; an upload is kept while any job still references it; the budget is charged in full when a running sketch job is canceled or swept; the examples come from the built-in fake generator and test images |
+| B8 | No new endpoints. Security headers on every response, `/docs`, `/redoc` and `/openapi.json` return 404 when `ENV=production`, `docs/openapi.json` exported, internal-only `/metrics` (not part of the API), settings `SENTRY_DSN` and `METRICS_PORT`, `CORS_ORIGINS` may not be `*` in production. Behaviour of every endpoint is unchanged. The security-header example comes from a real run through Caddy (local, `localhost`, internal CA) |

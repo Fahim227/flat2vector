@@ -5,7 +5,7 @@ from types import MappingProxyType
 from typing import Any, ClassVar
 
 from app.features.jobs.domain import Job
-from app.features.jobs.ports import CancelFlags, JobsUnitOfWork, ProgressBus, ProgressCallback
+from app.features.jobs.ports import CancelFlags, JobMetrics, JobsUnitOfWork, ProgressBus, ProgressCallback
 from app.features.jobs.runner import JobRunner
 from app.features.jobs.stopping import CANCEL_POLL_S
 from app.features.vector_jobs.domain import (
@@ -40,6 +40,7 @@ class VectorJobRunner(JobRunner):
         vectorizer: Vectorizer,
         exporters: ExporterLookup,
         flags: CancelFlags,
+        metrics: JobMetrics | None = None,
         cancel_poll_s: float = CANCEL_POLL_S,
         publish_interval_s: float = 0.25,
         save_interval_s: float = 1.0,
@@ -49,6 +50,7 @@ class VectorJobRunner(JobRunner):
             clock,
             bus,
             flags=flags,
+            metrics=metrics,
             cancel_poll_s=cancel_poll_s,
             publish_interval_s=publish_interval_s,
             save_interval_s=save_interval_s,

@@ -87,3 +87,9 @@ class ProgressBus(Protocol):
     def subscribe(self, job_id: str) -> AbstractAsyncContextManager[ProgressSubscription]:
         """Entering returns once the subscription is confirmed. Exiting always releases the connection."""
         ...
+
+
+class JobMetrics(Protocol):
+    def job_finished(self, job: Job) -> None:
+        """Count a job that just reached a terminal status. Sync, must not block; callers log failures."""
+        ...

@@ -5,7 +5,8 @@ from typing import Any, ClassVar
 import structlog
 
 from app.features.jobs.domain import Job, JobCanceled, JobError, ProgressEvent
-from app.features.jobs.ports import CancelFlags, JobsUnitOfWork, ProgressBus, ProgressCallback
+from app.features.jobs.metrics import record_finished
+from app.features.jobs.ports import CancelFlags, JobMetrics, JobsUnitOfWork, ProgressBus, ProgressCallback
 from app.features.jobs.progress import ProgressReporter
 from app.features.jobs.state_machine import JobStatus
 from app.features.jobs.stopping import CANCEL_POLL_S, CancelWatch, stopping_callback
@@ -27,6 +28,7 @@ class JobRunner(ABC):
         bus: ProgressBus,
         *,
         flags: CancelFlags,
+        metrics: JobMetrics | None = None,
         cancel_poll_s: float = CANCEL_POLL_S,
         publish_interval_s: float = 0.25,
         save_interval_s: float = 1.0,
@@ -35,6 +37,7 @@ class JobRunner(ABC):
         self._clock = clock
         self._bus = bus
         self._flags = flags
+        self._metrics = metrics
         self._cancel_poll_s = cancel_poll_s
         self._publish_interval_s = publish_interval_s
         self._save_interval_s = save_interval_s
@@ -100,10 +103,12 @@ class JobRunner(ABC):
                 await self._discard_safely(job)
                 stopped = await self._acknowledge_stop(job_id)
                 if stopped is not None:
+                    record_finished(self._metrics, stopped)
                     await self._publish(job_id, ProgressEvent.from_job(stopped))
                 return
             final, stored = await self._finish(job_id, result, error, reporter.reached)
             if final is not None:
+                record_finished(self._metrics, final)
                 await self._publish(job_id, ProgressEvent.from_job(final))
             elif stored in (JobStatus.CANCELED, JobStatus.FAILED):
                 await self._discard_safely(job)
@@ -144,6 +149,7 @@ class JobRunner(ABC):
                 await uow.jobs.save(job)
                 await uow.commit()
                 return job
+        record_finished(self._metrics, lost)
         await self._publish(lost.id, ProgressEvent.from_job(lost))
         return None
 

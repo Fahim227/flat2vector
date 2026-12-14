@@ -45,7 +45,7 @@ return 1
 """
 
 
-def _hash_key(day: date) -> str:
+def budget_hash_key(day: date) -> str:
     return f"ai:budget:{day.isoformat()}"
 
 
@@ -64,7 +64,7 @@ class RedisAiBudget:
         amount = images * self._unit_micros
         try:
             granted = await self._reserve_script(
-                keys=[_hash_key(today)], args=[self._cap_micros, amount, KEY_TTL_S]
+                keys=[budget_hash_key(today)], args=[self._cap_micros, amount, KEY_TTL_S]
             )
         except RedisError as exc:
             log.error("ai_budget_unavailable", job_id=job_id, exc_info=True)
@@ -77,7 +77,7 @@ class RedisAiBudget:
 
     async def settle(self, reservation: BudgetReservation, *, images: int, calls: int) -> None:
         charged_images = min(max(images, 0), reservation.images)
-        key = _hash_key(reservation.day)
+        key = budget_hash_key(reservation.day)
         try:
             applied = await self._settle_script(
                 keys=[key, f"{key}:settled"],
@@ -97,7 +97,7 @@ class RedisAiBudget:
 
     async def usage(self, day: date) -> AiUsage | None:
         try:
-            raw = await self._redis.hgetall(_hash_key(day))
+            raw = await self._redis.hgetall(budget_hash_key(day))
         except RedisError as exc:
             raise AiBudgetUnavailable from exc
         if not raw:

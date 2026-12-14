@@ -8,7 +8,13 @@ from botocore.config import Config
 
 from app.shared.config import Settings
 from app.shared.storage.client import create_s3_client
-from app.shared.storage.lifecycle import LIFECYCLE_RULE_ID, apply_expiry_rule, read_expiry_days
+from app.shared.storage.lifecycle import (
+    BACKUP_RULE_ID,
+    LIFECYCLE_RULE_ID,
+    apply_expiry_rule,
+    read_backup_days,
+    read_expiry_days,
+)
 from app.shared.storage.r2 import R2Storage
 from tests.conftest import MINIO_ACCESS_KEY, MINIO_SECRET_KEY, TEST_IP_SECRET
 from tests.shared.storage_contract import check_delete_prefix_contract, check_storage_contract
@@ -102,4 +108,12 @@ def test_lifecycle_rule_roundtrip(storage: R2Storage) -> None:
     apply_expiry_rule(client, BUCKET, days=3)
     assert read_expiry_days(client, BUCKET) == 3
     rules = client.get_bucket_lifecycle_configuration(Bucket=BUCKET)["Rules"]
-    assert [r["ID"] for r in rules] == [LIFECYCLE_RULE_ID]
+    ids = [r["ID"] for r in rules]
+    assert [i for i in ids if i.startswith(LIFECYCLE_RULE_ID)] == [
+        f"{LIFECYCLE_RULE_ID}-uploads",
+        f"{LIFECYCLE_RULE_ID}-results",
+        f"{LIFECYCLE_RULE_ID}-sketches",
+    ]
+    assert BACKUP_RULE_ID in ids
+    assert read_backup_days(client, BUCKET) == 14
+    assert not any(r["Filter"]["Prefix"] == "" for r in rules)  # nothing bucket-wide

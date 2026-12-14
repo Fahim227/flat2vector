@@ -1,0 +1,17 @@
+# Reverse proxy in front of the API. SITE_ADDRESS is the public host name (Caddy gets and renews its
+# certificate by itself) or, for a local trial, `localhost` (Caddy's own internal CA) or `http://localhost`.
+{$SITE_ADDRESS} {
+	# The API accepts 20 MiB files; 21 MB covers the multipart overhead. Larger bodies get 413 here.
+	request_body {
+		max_size 21MB
+	}
+
+	# SSE: send every event as soon as it arrives (no response buffering).
+	@sse path /v1/jobs/*/events
+	reverse_proxy @sse api:8000 {
+		flush_interval -1
+	}
+
+	# Only the API port is proxied; /metrics lives on a different, unpublished port.
+	reverse_proxy api:8000
+}

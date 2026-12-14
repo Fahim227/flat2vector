@@ -4,7 +4,8 @@ from collections.abc import Callable, Sequence
 import structlog
 
 from app.features.jobs.domain import Job, JobError, ProgressEvent
-from app.features.jobs.ports import ProgressBus
+from app.features.jobs.metrics import record_finished
+from app.features.jobs.ports import JobMetrics, ProgressBus
 from app.features.jobs.state_machine import JobStatus
 from app.features.sketch_jobs.domain import (
     ALL_STYLES,
@@ -52,6 +53,7 @@ class SketchJobRunner:
         ids: IdFactory,
         cost_per_image_usd: float,
         budget: AiBudget,
+        metrics: JobMetrics | None = None,
     ) -> None:
         self._uow = uow
         self._clock = clock
@@ -63,6 +65,7 @@ class SketchJobRunner:
         self._ids = ids
         self._cost = cost_per_image_usd
         self._budget = budget
+        self._metrics = metrics
 
     async def _publish(self, job_id: str, event: ProgressEvent) -> None:
         try:
@@ -115,6 +118,7 @@ class SketchJobRunner:
                     await uow.commit()
                     failed = False
             if failed:
+                record_finished(self._metrics, job)
                 await self._settle(job, images=0, calls=0)
                 await self._publish(job_id, ProgressEvent.from_job(job))
                 return None
@@ -257,6 +261,7 @@ class SketchJobRunner:
                         failed_styles=[s.value for s in failed],
                         status=job.status.value,
                     )
+            record_finished(self._metrics, job)
             await self._settle(job, images=len(options), calls=calls)
             await self._publish(job_id, ProgressEvent.from_job(job))
 

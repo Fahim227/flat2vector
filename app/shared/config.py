@@ -58,6 +58,13 @@ class Settings(BaseSettings):
     rate_limit_reads_per_minute: int = Field(
         120, ge=1, description="Job/upload/option reads per client IP per minute"
     )
+    sentry_dsn: SecretStr | None = Field(None, description="Sentry DSN; empty = error tracking off")
+    metrics_port: int = Field(
+        9100,
+        ge=1,
+        le=65535,
+        description="Internal port of the Prometheus /metrics server (gunicorn master, each Celery worker)",
+    )
     celery_visibility_timeout_s: int = Field(
         210,
         ge=1,
@@ -98,12 +105,25 @@ class Settings(BaseSettings):
             return None
         return value
 
+    @field_validator("sentry_dsn", mode="before")
+    @classmethod
+    def _empty_sentry_dsn_is_none(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
     @field_validator("cors_origins", mode="before")
     @classmethod
     def _split_cors_origins(cls, value: Any) -> Any:
         if isinstance(value, str):
             return [part.strip() for part in value.split(",") if part.strip()]
         return value
+
+    @model_validator(mode="after")
+    def _no_wildcard_cors_in_production(self) -> "Settings":
+        if self.env == "production" and "*" in self.cors_origins:
+            raise ValueError("CORS_ORIGINS must list explicit origins, not *, when ENV=production")
+        return self
 
     @model_validator(mode="after")
     def _require_gemini_key_in_production(self) -> "Settings":

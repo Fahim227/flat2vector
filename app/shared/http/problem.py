@@ -7,6 +7,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from app.shared.errors import DomainError
+from app.shared.http.security_headers import SECURITY_HEADERS
 
 PROBLEM_JSON = "application/problem+json"
 
@@ -62,7 +63,8 @@ async def domain_error_handler(request: Request, exc: Exception) -> JSONResponse
 async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
     rid: str | None = getattr(request.state, "request_id", None)
     # ServerErrorMiddleware runs outside RequestIdMiddleware: the ContextVar is already
-    # reset, so pass the id explicitly and set the response header ourselves.
+    # reset, so pass the id explicitly and set the response header ourselves. The same goes for the
+    # security headers: SecurityHeadersMiddleware never sees this response.
     structlog.get_logger("app.http").error("unhandled_exception", exc_info=exc, request_id=rid)
     return problem_response(
         status=500,
@@ -70,7 +72,7 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
         title="Internal server error",
         detail="An unexpected error occurred.",
         request_id=rid,
-        headers={"X-Request-Id": rid} if rid else None,
+        headers={**SECURITY_HEADERS, **({"X-Request-Id": rid} if rid else {})},
     )
 
 

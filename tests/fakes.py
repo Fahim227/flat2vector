@@ -744,3 +744,16 @@ def override_limits(
     app.dependency_overrides[get_rate_limiter] = lambda: RecordingRateLimiter(shared)
     shared_budget = budget if budget is not None else FakeAiBudget()
     app.dependency_overrides[get_ai_budget] = lambda: shared_budget
+
+
+class RecordingJobMetrics:
+    """JobMetrics that remembers (type, status) of every terminal job it was told about."""
+
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error = error
+        self.finished: list[tuple[str, str]] = []
+
+    def job_finished(self, job: Job) -> None:
+        self.finished.append((job.type.value, job.status.value))
+        if self.error is not None:
+            raise self.error

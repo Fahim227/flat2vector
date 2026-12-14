@@ -10,13 +10,18 @@ from typing import TYPE_CHECKING, Annotated, Any
 import structlog
 from celery import Celery
 from fastapi import Depends, Request
+from prometheus_client import CollectorRegistry, multiprocess
+from redis import Redis as SyncRedis
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.features.jobs.adapters.celery_queue import CeleryJobQueue
+from app.features.jobs.adapters.prometheus_metrics import PrometheusJobMetrics
+from app.features.jobs.adapters.prometheus_metrics import init_series as init_job_series
 from app.features.jobs.adapters.redis_cancel_flags import RedisCancelFlags
 from app.features.jobs.adapters.redis_progress_bus import RedisProgressBus
 from app.features.jobs.adapters.sql_repository import SqlJobsUnitOfWork
+from app.features.jobs.metrics import JobStoppedMetrics
 from app.features.jobs.service import SSE_HEARTBEAT_S, JobCancelService, JobEventsService, JobQueryService
 from app.features.jobs.stopping import JobStopNotifier
 from app.features.maintenance.adapters.sql_retention import SqlRetentionUnitOfWork
@@ -28,6 +33,7 @@ from app.features.meta.adapters.checks import (
     StorageCheck,
     WorkerCheck,
 )
+from app.features.meta.adapters.queue_metrics import QueueLengthCollector
 from app.features.meta.ports import HealthCheck
 from app.features.meta.schemas import (
     ConfigOut,
@@ -37,8 +43,11 @@ from app.features.meta.schemas import (
 )
 from app.features.meta.service import ReadinessService
 from app.features.meta.tasks import PING_QUEUE, PING_TASK_NAME
+from app.features.sketch_jobs.adapters.budget_metrics import AiBudgetCollector
 from app.features.sketch_jobs.adapters.fake import FakeSketchGenerator
 from app.features.sketch_jobs.adapters.gemini import GeminiSketchGenerator
+from app.features.sketch_jobs.adapters.metered import MeteredSketchGenerator
+from app.features.sketch_jobs.adapters.metered import init_series as init_generator_series
 from app.features.sketch_jobs.adapters.redis_budget import RedisAiBudget
 from app.features.sketch_jobs.adapters.sql_repository import SqlAiUsageRepository, SqlSketchUnitOfWork
 from app.features.sketch_jobs.budget_release import SketchBudgetRelease
@@ -84,7 +93,7 @@ from app.shared.ports import Clock, RateLimiter
 from app.shared.storage.client import create_s3_client
 from app.shared.storage.local import LocalStorage
 from app.shared.storage.r2 import R2Storage
-from app.workers.config import create_celery
+from app.workers.config import QUEUE_AI, QUEUE_MAINTENANCE, QUEUE_VECTOR, create_celery
 
 if TYPE_CHECKING:
     from mypy_boto3_s3 import S3Client
@@ -345,7 +354,7 @@ def _stop_notifier(settings: Settings, redis: Redis) -> JobStopNotifier:
     return JobStopNotifier(
         RedisCancelFlags(redis),
         RedisProgressBus(redis),
-        [SketchBudgetRelease(_make_budget(settings, redis))],
+        [SketchBudgetRelease(_make_budget(settings, redis)), JobStoppedMetrics(PrometheusJobMetrics())],
     )
 
 
@@ -398,6 +407,7 @@ async def run_vector_job(job_id: str) -> None:
             vectorizer=Sketch2VectorCli(settings.vectorizer_script),
             exporters=default_registry(),
             flags=RedisCancelFlags(redis),
+            metrics=PrometheusJobMetrics(),
         )
         await runner.run(job_id)
 
@@ -427,11 +437,12 @@ def _sketch_runner(
         bus=RedisProgressBus(redis),
         photos=PhotoSourceResolver(partial(SqlUploadsUnitOfWork, session_factory), clock),
         storage=storage,
-        generator=generator,
+        generator=MeteredSketchGenerator(generator),
         prompts=PromptBuilder(),
         ids=RandomIds(),
         cost_per_image_usd=cost_per_image_usd,
         budget=_make_budget(settings, redis),
+        metrics=PrometheusJobMetrics(),
     )
 
 
@@ -509,3 +520,24 @@ async def cleanup_expired() -> dict[str, int]:
     async with _worker_scope(settings) as (session_factory, storage, _redis):
         cleaner = RetentionCleaner(partial(SqlRetentionUnitOfWork, session_factory), storage, SystemClock())
         return dataclasses.asdict(await cleaner.run())
+
+
+def build_scrape_registry(settings: Settings, *, with_gauges: bool) -> CollectorRegistry:
+    """Registry behind one internal /metrics port: every process's counters merged (multiprocess mode).
+
+    ``with_gauges`` adds the values read from Redis at scrape time (AI budget, queue lengths); only the
+    API's server sets it, so those series come from one target.
+    """
+    registry = CollectorRegistry()
+    multiprocess.MultiProcessCollector(registry)  # type: ignore[no-untyped-call]
+    if with_gauges:
+        redis = SyncRedis.from_url(settings.redis_url, socket_connect_timeout=1, socket_timeout=2)
+        registry.register(AiBudgetCollector(redis, cap_usd=settings.ai_daily_budget_usd, clock=SystemClock()))
+        registry.register(QueueLengthCollector(redis, [QUEUE_AI, QUEUE_VECTOR, QUEUE_MAINTENANCE]))
+    return registry
+
+
+def init_metric_series() -> None:
+    """Zero-initialise the labelled counters in this process (see the adapters' init_series)."""
+    init_job_series()
+    init_generator_series()

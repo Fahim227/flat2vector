@@ -1,0 +1,28 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+scrape_configs:
+  # Every service that counts something exposes its own internal /metrics (METRICS_PORT, default 9100).
+  # jobs_total and friends are summed across these targets in the rules.
+  - job_name: api
+    static_configs: [{ targets: ["api:9100"] }]
+  - job_name: workers
+    static_configs:
+      - targets: ["worker-ai:9100", "worker-vector:9100", "worker-maint:9100"]
+
+  # /readyz as an outside user sees it: through the internal API address, probed by blackbox_exporter.
+  - job_name: readyz
+    metrics_path: /probe
+    params: { module: [http_2xx] }
+    static_configs: [{ targets: ["http://api:8000/readyz"] }]
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox:9115

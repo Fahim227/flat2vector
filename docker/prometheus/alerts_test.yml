@@ -1,0 +1,121 @@
+# promtool test rules docker/prometheus/alerts_test.yml
+rule_files:
+  - alerts.yml
+evaluation_interval: 1m
+
+tests:
+  - name: failure rate above 10% fires
+    interval: 1m
+    input_series:
+      - series: 'jobs_total{type="vector",status="succeeded"}'
+        values: "0+8x30"    # 8 per minute
+      - series: 'jobs_total{type="vector",status="failed"}'
+        values: "0+2x30"    # 2 per minute: 20% of the ended jobs
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: JobFailureRateHigh
+        exp_alerts: []      # still pending (for: 5m)
+      - eval_time: 25m
+        alertname: JobFailureRateHigh
+        exp_alerts:
+          - exp_labels: { severity: page }
+            exp_annotations:
+              summary: "More than 10% of jobs failed in the last 15 minutes"
+
+  - name: failure rate of 5% does not fire
+    interval: 1m
+    input_series:
+      - series: 'jobs_total{type="vector",status="succeeded"}'
+        values: "0+19x30"
+      - series: 'jobs_total{type="vector",status="failed"}'
+        values: "0+1x30"
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: JobFailureRateHigh
+        exp_alerts: []
+
+  - name: a single failure in a quiet period does not fire
+    interval: 1m
+    input_series:
+      - series: 'jobs_total{type="vector",status="succeeded"}'
+        values: "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"
+      - series: 'jobs_total{type="vector",status="failed"}'
+        values: "0 0 0 0 0 0 0 0 0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: JobFailureRateHigh
+        exp_alerts: []
+
+  - name: failures summed across the API, the vector worker and the maintenance worker
+    interval: 1m
+    input_series:
+      - series: 'jobs_total{type="vector",status="succeeded",job="workers",instance="worker-vector:9100"}'
+        values: "0+3x30"
+      - series: 'jobs_total{type="vector",status="failed",job="workers",instance="worker-vector:9100"}'
+        values: "0+1x30"
+      - series: 'jobs_total{type="vector",status="failed",job="workers",instance="worker-maint:9100"}'
+        values: "0+1x30"
+      - series: 'jobs_total{type="vector",status="succeeded",job="api",instance="api:9100"}'
+        values: "0+0x30"
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: JobFailureRateHigh
+        exp_alerts:
+          - exp_labels: { severity: page }
+            exp_annotations:
+              summary: "More than 10% of jobs failed in the last 15 minutes"
+
+  - name: AI budget above 80% fires, below does not
+    interval: 1m
+    input_series:
+      - series: 'ai_budget_cap_usd{job="api"}'
+        values: "5x10"
+      - series: 'ai_budget_remaining_usd{job="api"}'
+        values: "4.5 4 3 2 1.2 0.9 0.5 0.5 0.5 0.5"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: AiBudgetNearlyUsed
+        exp_alerts: []       # 1.2 left of 5 = 76% used
+      - eval_time: 8m
+        alertname: AiBudgetNearlyUsed
+        exp_alerts:
+          - exp_labels: { severity: warn, job: api }
+            exp_annotations:
+              summary: "More than 80% of today's AI budget is used"
+
+  - name: readyz failing for 2 minutes fires
+    interval: 30s
+    input_series:
+      - series: 'probe_success{job="readyz",instance="http://api:8000/readyz"}'
+        values: "1 1 1 0 0 0 0 0 0 0 0"
+    alert_rule_test:
+      - eval_time: 90s
+        alertname: ReadyzFailing
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: ReadyzFailing
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: readyz
+              instance: "http://api:8000/readyz"
+            exp_annotations:
+              summary: "/readyz has been failing for 2 minutes"
+
+  - name: vector queue above 50 fires, only for the vector queue
+    interval: 1m
+    input_series:
+      - series: 'celery_queue_length{queue="vector"}'
+        values: "0 10 60 60 60 60 60"
+      - series: 'celery_queue_length{queue="ai"}'
+        values: "90 90 90 90 90 90 90"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: VectorQueueBacklog
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: VectorQueueBacklog
+        exp_alerts:
+          - exp_labels: { severity: warn, queue: vector }
+            exp_annotations:
+              summary: "More than 50 vector tasks are waiting"

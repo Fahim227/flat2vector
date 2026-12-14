@@ -1,0 +1,42 @@
+groups:
+  - name: flat2vector
+    rules:
+      # More than 10% of the jobs that ended in the last 15 minutes failed (cancels do not count).
+      # The second condition keeps one failed job out of a quiet hour from paging anyone.
+      - alert: JobFailureRateHigh
+        expr: |
+          (
+            sum(increase(jobs_total{status="failed"}[15m]))
+            /
+            sum(increase(jobs_total{status=~"succeeded|failed"}[15m]))
+          ) > 0.10
+          and
+          sum(increase(jobs_total{status=~"succeeded|failed"}[15m])) >= 5
+        for: 5m
+        labels: { severity: page }
+        annotations:
+          summary: "More than 10% of jobs failed in the last 15 minutes"
+
+      # Today's AI budget (spent plus reserved) is above 80% of the daily cap.
+      - alert: AiBudgetNearlyUsed
+        expr: (ai_budget_cap_usd - ai_budget_remaining_usd) / ai_budget_cap_usd > 0.80
+        for: 1m
+        labels: { severity: warn }
+        annotations:
+          summary: "More than 80% of today's AI budget is used"
+
+      # /readyz has not answered 2xx for 2 minutes (database, Redis, storage or worker down).
+      - alert: ReadyzFailing
+        expr: probe_success{job="readyz"} == 0
+        for: 2m
+        labels: { severity: page }
+        annotations:
+          summary: "/readyz has been failing for 2 minutes"
+
+      # More than 50 vector tasks are waiting: workers are down or the queue is outgrowing them.
+      - alert: VectorQueueBacklog
+        expr: celery_queue_length{queue="vector"} > 50
+        for: 2m
+        labels: { severity: warn }
+        annotations:
+          summary: "More than 50 vector tasks are waiting"

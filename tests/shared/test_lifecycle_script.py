@@ -4,7 +4,7 @@ from typing import Any
 
 import pytest
 
-from app.shared.storage.lifecycle import LIFECYCLE_RULE_ID, apply_expiry_rule
+from app.shared.storage.lifecycle import apply_expiry_rule
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "apply_lifecycle.py"
 
@@ -61,24 +61,39 @@ def test_r2_backend_applies_the_rule(
     client = StubClient()
     monkeypatch.setattr(module, "create_s3_client", lambda *a, **k: client)
     assert module.main(["--days", "3"]) == 0
-    assert client.calls == [
-        {
-            "Bucket": "bkt",
-            "LifecycleConfiguration": {
-                "Rules": [
-                    {
-                        "ID": LIFECYCLE_RULE_ID,
-                        "Status": "Enabled",
-                        "Filter": {"Prefix": ""},
-                        "Expiration": {"Days": 3},
-                    }
-                ]
-            },
-        }
-    ]
-    assert "delete objects after 3 days" in capsys.readouterr().out
+    assert len(client.calls) == 1
+    call = client.calls[0]
+    assert call["Bucket"] == "bkt"
+    rules = {r["Filter"]["Prefix"]: r for r in call["LifecycleConfiguration"]["Rules"]}
+    # app data expires after --days, the dumps under backups/ after --backup-days; no bucket-wide rule
+    assert set(rules) == {"uploads/", "results/", "sketches/", "backups/"}
+    assert {p: r["Expiration"]["Days"] for p, r in rules.items()} == {
+        "uploads/": 3,
+        "results/": 3,
+        "sketches/": 3,
+        "backups/": 14,
+    }
+    assert all(r["Status"] == "Enabled" for r in rules.values())
+    assert len({r["ID"] for r in rules.values()}) == 4
+    out = capsys.readouterr().out
+    assert "after 3 days" in out
+    assert "backups/ objects after 14 days" in out
 
 
 def test_zero_days_is_refused() -> None:
     with pytest.raises(ValueError):
         apply_expiry_rule(StubClient(), "b", days=0)  # type: ignore[arg-type]
+
+
+def test_zero_backup_days_is_refused() -> None:
+    with pytest.raises(ValueError):
+        apply_expiry_rule(StubClient(), "b", backup_days=0)  # type: ignore[arg-type]
+
+
+def test_data_prefixes_cover_every_key_layout_and_exclude_backups() -> None:
+    from app.features.maintenance.domain import job_prefixes, upload_prefix
+    from app.shared.storage.lifecycle import BACKUP_PREFIX, DATA_PREFIXES
+
+    keys = [*job_prefixes("job_x"), upload_prefix("upl_x")]
+    assert all(any(k.startswith(p) for p in DATA_PREFIXES) for k in keys)
+    assert not any(BACKUP_PREFIX.startswith(p) or p.startswith(BACKUP_PREFIX) for p in DATA_PREFIXES)

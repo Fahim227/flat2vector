@@ -1,0 +1,211 @@
+# Production stack for one small server. Dev keeps using docker-compose.yml.
+#
+#   make deploy TAG=<tag>        # migrate, restart, smoke test
+#   make rollback TAG=<prev>     # previous image, no migration
+#
+# ENV_FILE (default .env.prod) holds the settings; the same file is passed to compose for ${...} below.
+# Third-party images are pinned by tag and digest, resolved with `docker image inspect`.
+name: flat2vector-prod
+
+x-app: &app
+  image: ${REGISTRY:-}flat2vector-api:${TAG:?set TAG, e.g. make deploy TAG=2026-12-14}
+  env_file: ${ENV_FILE:-.env.prod}
+  restart: unless-stopped
+  pull_policy: missing
+
+# Every process that counts something writes its values here; the service's own /metrics port merges them.
+x-metrics-env: &metrics-env
+  PROMETHEUS_MULTIPROC_DIR: /tmp/prom
+
+x-worker: &worker
+  <<: *app
+  environment: *metrics-env
+  tmpfs: ["/tmp/prom:mode=1777"]  # explicit: after a container restart Docker re-mounts tmpfs as 0755 root
+  healthcheck: { disable: true }  # the image HEALTHCHECK probes the API's /healthz
+  depends_on:
+    redis: { condition: service_healthy }
+    migrate: { condition: service_completed_successfully }
+
+services:
+  postgres:
+    image: postgres:16-alpine@sha256:a0aa83bb6b608d6d3471e79745b6be0fd25f09d1ae6a2ad87bb4b0074816ffbf
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in the env file}
+      POSTGRES_DB: flat2vector
+    volumes: [pg:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d flat2vector"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    # Broker, rate limits, AI budget and the progress bus: persist it and never evict.
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    volumes: [redis:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    <<: *app
+    restart: "no"
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  api:
+    <<: *app
+    # --forwarded-allow-ips: only Caddy may set X-Forwarded-For (the client IP behind the rate limits).
+    command:
+      - gunicorn
+      - "app.main:create_app()"
+      - -k
+      - uvicorn.workers.UvicornWorker
+      - -w
+      - "2"
+      - -b
+      - 0.0.0.0:8000
+      - --forwarded-allow-ips=${PROXY_IP:-172.29.55.10}
+      - --graceful-timeout
+      - "30"
+      - --no-control-socket  # gunicorn 27's admin socket wants a home directory the app user does not have
+    environment: *metrics-env
+    tmpfs: ["/tmp/prom:mode=1777"]  # explicit: after a container restart Docker re-mounts tmpfs as 0755 root
+    expose: ["8000", "9100"]  # 9100 = /metrics, reachable from the compose network only, never published
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+
+  worker-ai:
+    <<: *worker
+    # threads pool: Celery time limits do not apply here; the stuck-job sweep covers a hung call.
+    command:
+      ["celery", "-A", "app.workers.celery_app:celery_app", "worker", "-Q", "ai", "-P", "threads", "-c", "8", "-n", "ai@%h", "--loglevel", "INFO"]
+    stop_grace_period: 300s  # a sketch job can run up to ~4 minutes: warm shutdown lets it finish
+
+  worker-vector:
+    <<: *worker
+    command:
+      - celery
+      - -A
+      - app.workers.celery_app:celery_app
+      - worker
+      - -Q
+      - vector
+      - -P
+      - prefork
+      - -c
+      - "${VECTOR_CONCURRENCY:-2}"
+      - --max-tasks-per-child
+      - "50"
+      - -n
+      - vector@%h
+      - --loglevel
+      - INFO
+    stop_grace_period: 200s  # the vector hard time limit is 180 s
+
+  worker-maint:
+    <<: *worker
+    command:
+      ["celery", "-A", "app.workers.celery_app:celery_app", "worker", "-Q", "maintenance", "-c", "1", "-n", "maint@%h", "--loglevel", "INFO"]
+    stop_grace_period: 60s
+
+  beat:
+    # Exactly one instance, ever: two beats would schedule every maintenance task twice.
+    <<: *app
+    command: ["celery", "-A", "app.workers.celery_app:celery_app", "beat", "--loglevel", "INFO", "-s", "/tmp/celerybeat-schedule"]
+    healthcheck: { disable: true }
+    depends_on:
+      redis: { condition: service_healthy }
+
+  caddy:
+    image: caddy:2.11-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    restart: unless-stopped
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:?set SITE_ADDRESS to the public host name}
+    ports: ["80:80", "443:443", "443:443/udp"]
+    volumes:
+      - ./docker/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      default:
+        ipv4_address: ${PROXY_IP:-172.29.55.10}
+    depends_on: [api]
+
+  # --- optional: `--profile monitoring` ---------------------------------------------------------
+  prometheus:
+    profiles: [monitoring]
+    image: prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
+    restart: unless-stopped
+    volumes:
+      - ./docker/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./docker/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus:/prometheus
+    ports: ["127.0.0.1:9090:9090"]  # the server itself only; use an SSH tunnel to reach it
+    depends_on: [api, blackbox]
+
+  blackbox:
+    profiles: [monitoring]
+    image: prom/blackbox-exporter:v0.30.0@sha256:a4b19cef2800d1ab47dd77f7feb9cd9295d45419b0354339f45c912358b5286e
+    restart: unless-stopped
+    command: ["--config.file=/etc/blackbox/blackbox.yml"]
+    volumes: ["./docker/prometheus/blackbox.yml:/etc/blackbox/blackbox.yml:ro"]
+
+  # --- local stand-in for R2: `--profile local-r2` (never on a real server) ---------------------
+  minio:
+    profiles: [local-r2]
+    image: cgr.dev/chainguard/minio@sha256:f0c756e741c11dc1f85618403c28c39915cd5618ce41437aac80dfdfc4579d6d
+    command: server /data --console-address :9001
+    environment:
+      MINIO_ROOT_USER: ${R2_ACCESS_KEY_ID}
+      MINIO_ROOT_PASSWORD: ${R2_SECRET_ACCESS_KEY}
+    volumes: [minio:/data]
+    ports: ["127.0.0.1:${MINIO_HOST_PORT:-9000}:9000"]  # for the load test's direct SVG download
+
+  createbucket:
+    profiles: [local-r2]
+    image: amazon/aws-cli:2.43.6@sha256:79f6b42c51f4a3666db5f387a68c997e68910d2f1224183381cf6f39e947bbb9
+    env_file: ${ENV_FILE:-.env.prod}
+    environment:
+      AWS_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID}
+      AWS_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY}
+      AWS_DEFAULT_REGION: us-east-1
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        for i in $$(seq 1 30); do
+          if aws --endpoint-url "$$R2_ENDPOINT" s3api head-bucket --bucket "$$R2_BUCKET" 2>/dev/null \
+            || aws --endpoint-url "$$R2_ENDPOINT" s3api create-bucket --bucket "$$R2_BUCKET" 2>/dev/null; then
+            echo "bucket $$R2_BUCKET ready"
+            exit 0
+          fi
+          sleep 1
+        done
+        echo "bucket $$R2_BUCKET not ready after 30 attempts" >&2
+        exit 1
+    depends_on: [minio]
+    restart: "no"
+
+networks:
+  default:
+    ipam:
+      config:
+        # Containers get addresses from the upper half; the lower half holds Caddy's fixed one.
+        - subnet: ${PROXY_SUBNET:-172.29.55.0/24}
+          ip_range: ${PROXY_DYNAMIC_RANGE:-172.29.55.128/25}
+
+volumes:
+  pg: {}
+  redis: {}
+  caddy_data: {}
+  caddy_config: {}
+  prometheus: {}
+  minio: {}
