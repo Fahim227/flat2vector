@@ -25,6 +25,10 @@ class Settings(BaseSettings):
     redis_url: str = Field(description="Celery broker/result backend and Redis checks, redis:// or rediss://")
     storage_backend: Literal["r2", "local"] = "r2"
     r2_endpoint: str | None = None
+    r2_public_endpoint: str | None = Field(
+        None,
+        description="Host clients use for signed download links, e.g. http://localhost:9000",
+    )
     r2_bucket: str | None = None
     r2_access_key_id: str | None = None
     r2_secret_access_key: SecretStr | None = None
@@ -84,9 +88,9 @@ class Settings(BaseSettings):
     def _check_redis_url(cls, value: str) -> str:
         return _require_prefix(value, ("redis://", "rediss://"))
 
-    @field_validator("r2_endpoint")
+    @field_validator("r2_endpoint", "r2_public_endpoint")
     @classmethod
-    def _check_r2_endpoint(cls, value: str | None) -> str | None:
+    def _check_r2_endpoints(cls, value: str | None) -> str | None:
         if value is None or value == "":
             return value
         return _require_prefix(value, ("http://", "https://"))

@@ -4,7 +4,7 @@ What the API does **today**, as built. `docs/design.md` describes the target des
 
 - **Base URL (local):** `http://localhost:8000`
 - **Interactive docs:** `http://localhost:8000/docs` (Swagger), schema at `/openapi.json`. Both are **off when `ENV=production`** (404); the schema is committed as `docs/openapi.json` (regenerate with `make openapi`, a test fails when it is stale) for generating the web app's TypeScript client
-- **Last updated:** slice B8 (tag `b8`)
+- **Last updated:** slice B8 (tag `b8`) plus the `R2_PUBLIC_ENDPOINT` setting (post-B8)
 
 | Method | Path | Purpose | Since |
 | --- | --- | --- | --- |
@@ -185,7 +185,7 @@ curl -s -F file=@jacket_1.jpeg -F declared_kind=flat_sketch localhost:8000/v1/up
 
 **Errors:** 400 `invalid_image`, 413 `file_too_large`, 415 `unsupported_media_type`, 422 `validation_error` (missing `file`, or `declared_kind` missing / not one of the two values), 429 `rate_limited`.
 
-> **Known limitation (local Docker):** `preview_url` is signed for `minio:9000`, a hostname only reachable inside Docker. A public storage URL setting is still to come.
+> **Signed links and `R2_PUBLIC_ENDPOINT`:** every signed link (`preview_url`, sketch `image_url`, the `files/{format}` redirect) uses the host in `R2_PUBLIC_ENDPOINT` when it is set, e.g. `http://localhost:9000` (the dev compose publishes MinIO on port 9000). The link must be openable by whoever follows it, so set it to an address the browser or frontend can reach. Unset, links use `R2_ENDPOINT` (`minio:9000` in the dev compose, which only resolves inside Docker); with real R2 no setting is needed.
 
 ## GET /v1/uploads/{upload_id}
 
@@ -708,10 +708,9 @@ Line accuracy (F1): 99.9%
 2. **409** `invalid_state` — the job has not succeeded yet.
 3. **404** `not_found` — the job has no file in that format (it was not requested).
 
-> **Known limitation (local Docker):** the redirect points at `minio:9000`, only reachable inside Docker. To fetch it locally, follow the link from a container:
+> **Local Docker:** the redirect points at `R2_PUBLIC_ENDPOINT` (see the note under `POST /v1/uploads`), so `curl -L` works with no extra step once it is set:
 > ```bash
-> LOC=$(curl -s -o /dev/null -w '%{redirect_url}' localhost:8000/v1/jobs/$JOB/files/svg)
-> docker compose exec -T api python -c "import sys,urllib.request as u; sys.stdout.buffer.write(u.urlopen(sys.argv[1]).read())" "$LOC" > out.svg
+> curl -L -o out.svg localhost:8000/v1/jobs/$JOB/files/svg
 > ```
 
 ## POST /v1/jobs/{job_id}/cancel
@@ -1001,3 +1000,4 @@ curl -s localhost:8000/v1/config
 | B6 | Per-IP rate limits (`429 rate_limited` with `Retry-After`; `RateLimit-Limit` / `RateLimit-Remaining` on every limited response), a daily AI budget (`503 ai_budget_exhausted` with `Retry-After`) and the `Idempotency-Key` header on `POST /v1/sketch-jobs` and `POST /v1/vector-jobs` (`409 idempotency_conflict`). Deviations from `docs/design.md` and the build guide: `AI_ENABLED` now defaults to `true` (with no Gemini key the worker keeps drawing fake sketches; production needs a key or `AI_ENABLED=false`); the budget is counted in generated images at `AI_COST_PER_IMAGE_USD` (also with the fake generator), reserved per requested style and settled when the job ends, instead of calls; `Retry-After` is also sent with `ai_budget_exhausted`; the `reads` limit covers every resource `GET` (`/v1/jobs/{id}`, `/events`, `/files/{format}`, `/v1/uploads/{id}`, `/v1/sketch-options/{id}`), not only the job list and events; the rate limiter fails open when Redis is down, the AI budget fails closed (`503 service_unavailable`); a reservation is only released when the job finishes, so a lost worker keeps its hold until the day ends; `ai_usage_daily` is filled hourly by a `beat` service (`maintenance.ai_usage_rollup`); no `RateLimit-Reset` / `RateLimit-Policy` headers. The examples in this file come from the built-in fake generator (no Gemini key was configured) |
 | B7 | `POST /v1/jobs/{job_id}/cancel`, the `canceled` event, the `worker_timeout` job error, an hourly cleanup of expired jobs, uploads and files, and a bucket expiry rule (`scripts/apply_lifecycle.py`). Deviations from `docs/design.md` and the build guide: cancel shares the `reads` limit and answers `202` with the job; the Celery task id is the job id (no new column); `worker_timeout` limits are vector 180 s and sketch 600 s plus 60 s; `CELERY_VISIBILITY_TIMEOUT_S` (default 210 s) means a job whose worker crashed is retried after about 3.5 minutes; an upload is kept while any job still references it; the budget is charged in full when a running sketch job is canceled or swept; the examples come from the built-in fake generator and test images |
 | B8 | No new endpoints. Security headers on every response, `/docs`, `/redoc` and `/openapi.json` return 404 when `ENV=production`, `docs/openapi.json` exported, internal-only `/metrics` (not part of the API), settings `SENTRY_DSN` and `METRICS_PORT`, `CORS_ORIGINS` may not be `*` in production. Behaviour of every endpoint is unchanged. The security-header example comes from a real run through Caddy (local, `localhost`, internal CA) |
+| post-B8 | New setting `R2_PUBLIC_ENDPOINT`: the host used in signed links (`preview_url`, `image_url`, file redirects) so a browser can open them. The dev compose now publishes MinIO on port 9000. No endpoint or response-shape change |

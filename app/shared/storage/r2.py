@@ -16,9 +16,11 @@ _MISSING_CODES = {"NoSuchKey", "404", "NotFound"}
 class R2Storage:
     """ObjectStorage and UrlSigner over the S3 API (Cloudflare R2, MinIO)."""
 
-    def __init__(self, client: S3Client, bucket: str) -> None:
+    def __init__(self, client: S3Client, bucket: str, signing_client: S3Client | None = None) -> None:
         self._client = client
         self._bucket = bucket
+        # Signing is local (no network call): a client on the public endpoint makes links a browser can open.
+        self._signing_client = signing_client or client
 
     async def put(self, key: str, data: bytes, content_type: str) -> None:
         await asyncio.to_thread(
@@ -62,4 +64,4 @@ class R2Storage:
         params = {"Bucket": self._bucket, "Key": key}
         if download_name is not None:
             params["ResponseContentDisposition"] = f'attachment; filename="{download_name}"'
-        return self._client.generate_presigned_url("get_object", Params=params, ExpiresIn=ttl_seconds)
+        return self._signing_client.generate_presigned_url("get_object", Params=params, ExpiresIn=ttl_seconds)

@@ -283,3 +283,15 @@ def test_zero_celery_visibility_timeout_is_rejected(env: Callable[..., None]) ->
     env(DATABASE_URL=DB, REDIS_URL=REDIS, CELERY_VISIBILITY_TIMEOUT_S="0", **BASE)
     with pytest.raises(ConfigError, match="CELERY_VISIBILITY_TIMEOUT_S"):
         load_settings()
+
+
+def test_r2_public_endpoint_is_optional_and_validated(env: Callable[..., None]) -> None:
+    env(DATABASE_URL=DB, REDIS_URL=REDIS, **BASE)
+    assert load_settings().r2_public_endpoint is None
+
+    env(DATABASE_URL=DB, REDIS_URL=REDIS, R2_PUBLIC_ENDPOINT="http://localhost:9000", **BASE)
+    assert load_settings().r2_public_endpoint == "http://localhost:9000"
+
+    env(DATABASE_URL=DB, REDIS_URL=REDIS, R2_PUBLIC_ENDPOINT="localhost:9000", **BASE)
+    with pytest.raises(ConfigError):
+        load_settings()

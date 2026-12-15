@@ -28,6 +28,7 @@ services:
     # Pinned by digest: the chainguard MinIO build (quay.io and Docker Hub minio/minio do not pull).
     image: cgr.dev/chainguard/minio@sha256:f0c756e741c11dc1f85618403c28c39915cd5618ce41437aac80dfdfc4579d6d
     command: server /data --console-address :9001
+    ports: ["9000:9000"]  # signed download links point here (R2_PUBLIC_ENDPOINT)
     environment:
       MINIO_ROOT_USER: ${R2_ACCESS_KEY_ID}
       MINIO_ROOT_PASSWORD: ${R2_SECRET_ACCESS_KEY}

@@ -120,7 +120,12 @@ def _build_storage(settings: Settings) -> tuple[R2Storage | LocalStorage, "S3Cli
         if settings.r2_bucket is None:
             raise ValueError("R2_BUCKET is required when STORAGE_BACKEND=r2")
         storage_s3 = create_s3_client(settings, read_timeout=30, max_attempts=3)
-        return R2Storage(storage_s3, settings.r2_bucket), storage_s3
+        signing_s3 = (
+            create_s3_client(settings, endpoint_url=settings.r2_public_endpoint)
+            if settings.r2_public_endpoint
+            else None
+        )
+        return R2Storage(storage_s3, settings.r2_bucket, signing_s3), storage_s3
     return LocalStorage(settings.local_storage_dir), None
 
 
