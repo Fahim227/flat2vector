@@ -2,8 +2,8 @@
 
 What the API does **today**, as built. `docs/design.md` describes the target design; this file describes what is merged on `master`. It is updated in the same commit as any endpoint change.
 
-- **Base URL (local):** `http://localhost:8000`
-- **Interactive docs:** `http://localhost:8000/docs` (Swagger), schema at `/openapi.json`. Both are **off when `ENV=production`** (404); the schema is committed as `docs/openapi.json` (regenerate with `make openapi`, a test fails when it is stale) for generating the web app's TypeScript client
+- **Base URL (local):** `http://localhost:8002`
+- **Interactive docs:** `http://localhost:8002/docs` (Swagger), schema at `/openapi.json`. Both are **off when `ENV=production`** (404); the schema is committed as `docs/openapi.json` (regenerate with `make openapi`, a test fails when it is stale) for generating the web app's TypeScript client
 - **Last updated:** slice B8 (tag `b8`) plus the `R2_PUBLIC_ENDPOINT` setting (post-B8)
 
 | Method | Path | Purpose | Since |
@@ -93,7 +93,7 @@ x-request-id: req_Ch1k6s8XNPWgCJFRFi7rDx
 Liveness check. No dependencies are called.
 
 ```bash
-curl -i localhost:8000/healthz
+curl -i localhost:8002/healthz
 ```
 
 **200**
@@ -107,7 +107,7 @@ curl -i localhost:8000/healthz
 Checks `database` (`SELECT 1`), `redis` (`PING`), `storage` (bucket exists, or local directory writable) and `worker` (a Celery `ping` round trip) in parallel, 2 s each. Each check is `"up"` or `"down"`.
 
 ```bash
-curl -i localhost:8000/readyz
+curl -i localhost:8002/readyz
 ```
 
 **200** — all up
@@ -146,7 +146,7 @@ Uploads a garment image. The image is validated from its bytes, rotated per EXIF
 **Limits** (checked in this order): ≤ 20 MB → JPG/PNG → decodes fully → each side 256–8000 px → ≤ 40 megapixels. The whole request body is capped at 21 MB.
 
 ```bash
-curl -s -F file=@jacket_1.jpeg -F declared_kind=flat_sketch localhost:8000/v1/uploads
+curl -s -F file=@jacket_1.jpeg -F declared_kind=flat_sketch localhost:8002/v1/uploads
 ```
 
 **201**
@@ -192,7 +192,7 @@ curl -s -F file=@jacket_1.jpeg -F declared_kind=flat_sketch localhost:8000/v1/up
 Returns the same body as the `201` above, with a freshly signed `preview_url`.
 
 ```bash
-curl -s localhost:8000/v1/uploads/upl_as0OYb1H5mi5Lo3QcmLoDn
+curl -s localhost:8002/v1/uploads/upl_as0OYb1H5mi5Lo3QcmLoDn
 ```
 
 **200** — the upload. **404** `not_found` — unknown id, malformed id, or expired upload. **429** `rate_limited` — more than 120 reads a minute.
@@ -264,7 +264,7 @@ Unknown fields, an empty or longer `styles` list, a duplicate or unknown style a
 **What happens.** The worker downscales the photo to at most 2048 px (JPEG) and asks Gemini for one drawing per style, all at once. A style that fails with a temporary error (429, 5xx, timeout, network) is retried up to three more times, after 2, 8 and 30 seconds; a refusal or a rejected request is not retried. The job **succeeds if at least one style produced an image**; styles that did not are listed in `result.failed_styles`. It fails only when every style fails. Each image is stored as a 1024 x 1024 PNG: black lines trimmed and centred on white. The sketches expire with the job.
 
 ```bash
-curl -si -X POST localhost:8000/v1/sketch-jobs -H 'Content-Type: application/json' \
+curl -si -X POST localhost:8002/v1/sketch-jobs -H 'Content-Type: application/json' \
      -d '{"upload_id":"upl_nYesMnlvrENrI9SmI6wvLC","garment_type":"jacket"}'
 ```
 
@@ -374,7 +374,7 @@ With `AI_ENABLED=false`:
 One AI sketch. Option ids come from `result.options[].id` of a succeeded sketch job; the same id can start a vector job.
 
 ```bash
-curl -s localhost:8000/v1/sketch-options/opt_iapj2Lm2YF7lnHSQmg9d7g
+curl -s localhost:8002/v1/sketch-options/opt_iapj2Lm2YF7lnHSQmg9d7g
 ```
 
 **200**
@@ -427,7 +427,7 @@ Mixing the fields (`type: "upload"` with a `sketch_option_id`, or the other way 
 **Validation** (all `422 validation_error`): unknown fields (including `outer_line_fill`, see the changelog), a boolean sent as anything else (`"yes"`, `1`), `formats` empty, with a duplicate or with an unknown value (`"dxf"`). The order of `formats` is kept in the stored job but does not matter: files are always produced in the order svg, pdf, eps, png, zip.
 
 ```bash
-curl -si -X POST localhost:8000/v1/vector-jobs -H 'Content-Type: application/json' \
+curl -si -X POST localhost:8002/v1/vector-jobs -H 'Content-Type: application/json' \
      -d '{"source":{"type":"upload","upload_id":"upl_xUJvqXmk8T23MjC2UhoIIw"},"options":{"formats":["svg","pdf","eps","png","zip"]}}'
 ```
 
@@ -451,7 +451,7 @@ curl -si -X POST localhost:8000/v1/vector-jobs -H 'Content-Type: application/jso
 A vector job from an AI sketch (real run, the sketch came from the fake generator; it succeeded):
 
 ```bash
-curl -si -X POST localhost:8000/v1/vector-jobs -H 'Content-Type: application/json' \
+curl -si -X POST localhost:8002/v1/vector-jobs -H 'Content-Type: application/json' \
      -d '{"source":{"type":"sketch_option","sketch_option_id":"opt_iapj2Lm2YF7lnHSQmg9d7g"},"options":{"formats":["svg"]}}'
 ```
 
@@ -512,7 +512,7 @@ Five parallel requests with one new key all returned the same job id and left on
 ## GET /v1/jobs/{job_id}
 
 ```bash
-curl -s localhost:8000/v1/jobs/job_e8zIrDllhjOfXy1EWFIYaz
+curl -s localhost:8002/v1/jobs/job_e8zIrDllhjOfXy1EWFIYaz
 ```
 
 **200** — the queued body is shown above; this is a real job for `jacket_1.jpeg` (all five formats) once it has succeeded, 18 s after it was created:
@@ -665,7 +665,7 @@ A sketch job has no `files`: `GET /v1/jobs/{job_id}/files/{format}` answers `404
 Downloads a finished job's file. `format` is one of the formats requested in `options.formats` (all five by default).
 
 ```bash
-curl -si localhost:8000/v1/jobs/job_e8zIrDllhjOfXy1EWFIYaz/files/pdf
+curl -si localhost:8002/v1/jobs/job_e8zIrDllhjOfXy1EWFIYaz/files/pdf
 ```
 
 **302** to a signed link, valid 15 minutes. Following it returns the file with the `Content-Type` below and `Content-Disposition: attachment; filename="job_e8zIrDllhjOfXy1EWFIYaz.<ext>"`.
@@ -710,7 +710,7 @@ Line accuracy (F1): 99.9%
 
 > **Local Docker:** the redirect points at `R2_PUBLIC_ENDPOINT` (see the note under `POST /v1/uploads`), so `curl -L` works with no extra step once it is set:
 > ```bash
-> curl -L -o out.svg localhost:8000/v1/jobs/$JOB/files/svg
+> curl -L -o out.svg localhost:8002/v1/jobs/$JOB/files/svg
 > ```
 
 ## POST /v1/jobs/{job_id}/cancel
@@ -783,7 +783,7 @@ and its events stream ends with `event: failed` and `"message":"The job took too
 Live progress of a job as **Server-Sent Events** (`text/event-stream`). It works for any job, in any state. The stream ends by itself after the last event, so a client that is not an `EventSource` can simply read until the connection closes.
 
 ```bash
-curl -N -i localhost:8000/v1/jobs/job_e8zIrDllhjOfXy1EWFIYaz/events
+curl -N -i localhost:8002/v1/jobs/job_e8zIrDllhjOfXy1EWFIYaz/events
 ```
 
 A real run for `jacket_1.jpeg` with all five formats, connected right after the job was created (the worker had not started yet, so the first event is the database snapshot with `id: 0`):
@@ -913,8 +913,8 @@ If every style fails, the stream ends with a `failed` event that keeps `stage: "
 **Resuming.** An `EventSource` that reconnects sends `Last-Event-ID`. Events with an id up to that value are not sent again, but a terminal event is always sent, so a reconnecting client still learns how the job ended. An empty or invalid `Last-Event-ID` is ignored.
 
 ```bash
-curl -N -H 'Last-Event-ID: 2' localhost:8000/v1/jobs/job_e8zIrDllhjOfXy1EWFIYaz/events   # ids 3 … 8 only
-curl -N -H 'Last-Event-ID: 3' localhost:8000/v1/jobs/job_e8zIrDllhjOfXy1EWFIYaz/events   # finished job: only id 8, completed
+curl -N -H 'Last-Event-ID: 2' localhost:8002/v1/jobs/job_e8zIrDllhjOfXy1EWFIYaz/events   # ids 3 … 8 only
+curl -N -H 'Last-Event-ID: 3' localhost:8002/v1/jobs/job_e8zIrDllhjOfXy1EWFIYaz/events   # finished job: only id 8, completed
 ```
 
 **Redis down.** There is no `503`. The stream sends the job's current state from the database and closes; for a running job the client reconnects and gets another snapshot (this is polling). If Redis fails while you are connected, the stream closes and `EventSource` reconnects with `Last-Event-ID`.
@@ -930,7 +930,7 @@ curl -N -H 'Last-Event-ID: 3' localhost:8000/v1/jobs/job_e8zIrDllhjOfXy1EWFIYaz/
 Defaults and allowed values for the vector options and the AI sketch jobs, so a UI can build its forms without hard-coding them.
 
 ```bash
-curl -s localhost:8000/v1/config
+curl -s localhost:8002/v1/config
 ```
 
 **200** (a real capture from a server with the default `AI_ENABLED=true`; no `RateLimit-*` headers, this route is not limited)

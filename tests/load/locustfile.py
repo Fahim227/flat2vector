@@ -1,7 +1,7 @@
 """Load test: users upload a small flat sketch, create a vector job, follow its SSE stream and
 download the SVG. Run it against a running stack:
 
-    make load-test HOST=http://localhost:8000 USERS=10 RUN=2m
+    make load-test HOST=http://localhost:8002 USERS=10 RUN=2m
 
 Targets (checked when the run ends; a miss sets a non-zero exit code):
   * no lost jobs: every job created reaches a terminal status within JOB_TIMEOUT_S

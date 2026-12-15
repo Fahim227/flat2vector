@@ -24,8 +24,8 @@ rollback: ; @test -n "$(TAG)" || { echo "usage: make rollback TAG=<previous imag
 smoke:    ; @test -n "$(URL)" || { echo "usage: make smoke URL=<base url> [SMOKE_FLAGS=--insecure]"; exit 2; }; python3 scripts/smoke_test.py $(URL) $(SMOKE_FLAGS)
 backup:   ; @test -n "$(TAG)" || { echo "usage: make backup TAG=<running image tag>"; exit 2; }; TAG=$(TAG) scripts/backup_postgres.sh
 
-# Load test against a running stack: make load-test HOST=http://localhost:8000 USERS=10 RUN=2m
-HOST ?= http://localhost:8000
+# Load test against a running stack: make load-test HOST=http://localhost:8002 USERS=10 RUN=2m
+HOST ?= http://localhost:8002
 USERS ?= 10
 RUN ?= 2m
 load-test: ; uv run locust -f tests/load/locustfile.py --headless --host $(HOST) -u $(USERS) -r 2 -t $(RUN) --stop-timeout 60 --only-summary
