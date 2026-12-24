@@ -4,7 +4,7 @@ What the API does **today**, as built. `docs/design.md` describes the target des
 
 - **Base URL (local):** `http://localhost:8002`
 - **Interactive docs:** `http://localhost:8002/docs` (Swagger), schema at `/openapi.json`. Both are **off when `ENV=production`** (404); the schema is committed as `docs/openapi.json` (regenerate with `make openapi`, a test fails when it is stale) for generating the web app's TypeScript client
-- **Last updated:** slice B8 (tag `b8`) plus the `R2_PUBLIC_ENDPOINT` setting and vector-job step reporting (post-B8)
+- **Last updated:** slice B8 (tag `b8`) plus the `R2_PUBLIC_ENDPOINT` setting, vector-job step reporting and longer vector time limits (post-B8)
 
 | Method | Path | Purpose | Since |
 | --- | --- | --- | --- |
@@ -231,7 +231,7 @@ A vector conversion runs the project's `sketch2vector_v3.py`; a sketch job asks 
 | `storage_unavailable` | The image could not be read from storage (`loading_source`) or the result files could not be written (`saving_files`); usually temporary |
 | `vectorizer_unavailable` | The server could not start the vectoriser (script missing, temporary directory not writable, interpreter not startable). A server problem, not the image |
 | `vectorize_failed` | The vectoriser exited with an error; `stage` says in which of its steps |
-| `vectorize_timeout` | The vectoriser ran longer than 140 s |
+| `vectorize_timeout` | The vectoriser ran longer than 300 s |
 | `export_failed` | Creating the PDF, EPS, PNG or ZIP file failed |
 | `unsupported_format` | The server has no exporter for a requested format (a server misconfiguration, not a client error) |
 | `ai_refused` | Sketch job: every style failed because the AI would not or could not draw it (safety filter, text instead of an image, unreadable image) |
@@ -1044,3 +1044,4 @@ curl -s localhost:8002/v1/config
 | B8 | No new endpoints. Security headers on every response, `/docs`, `/redoc` and `/openapi.json` return 404 when `ENV=production`, `docs/openapi.json` exported, internal-only `/metrics` (not part of the API), settings `SENTRY_DSN` and `METRICS_PORT`, `CORS_ORIGINS` may not be `*` in production. Behaviour of every endpoint is unchanged. The security-header example comes from a real run through Caddy (local, `localhost`, internal CA) |
 | post-B8 | New setting `R2_PUBLIC_ENDPOINT`: the host used in signed links (`preview_url`, `image_url`, file redirects) so a browser can open them. The dev compose now publishes MinIO on port 9000. No endpoint or response-shape change |
 | post-B8 (steps) | New vector stages `loading_source`, `starting_vectorizer` and `saving_files`; `error.stage` on every failed job; job error codes `storage_unavailable` and `vectorizer_unavailable`. Files are now stored only after every export has worked (an export failure leaves no files). No endpoint, request or database change. The cancel example's swept-job body was edited to add `"stage": null`, not recaptured; the other new examples come from a real run |
+| post-B8 (limits) | Longer vector time limits for slower servers: the vectoriser may run 300 s (was 140 s) before `vectorize_timeout`; the Celery soft/hard limits are 310 s / 330 s (were 150 s / 180 s), so `worker_timeout` for a vector job is now 330 s plus 60 s; `CELERY_VISIBILITY_TIMEOUT_S` defaults to 360 s (was 210 s). The vector worker runs one job at a time by default (`VECTOR_CONCURRENCY`, default 1, was 2). No endpoint, field or error-code change |

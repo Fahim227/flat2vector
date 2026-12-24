@@ -6,7 +6,7 @@ from app import container
 from app.features.jobs.domain import RUN_HARD_LIMIT_S, JobType
 from app.workers.config import QUEUE_VECTOR, TASK_VECTOR_RUN
 
-VECTOR_SOFT_TIME_LIMIT_S = 150
+VECTOR_SOFT_TIME_LIMIT_S = 310
 VECTOR_TIME_LIMIT_S = RUN_HARD_LIMIT_S[JobType.VECTOR]
 
 

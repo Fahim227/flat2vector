@@ -70,11 +70,11 @@ class Settings(BaseSettings):
         description="Internal port of the Prometheus /metrics server (gunicorn master, each Celery worker)",
     )
     celery_visibility_timeout_s: int = Field(
-        210,
+        360,
         ge=1,
         description=(
             "Seconds before a task held by a dead worker is redelivered; "
-            "must exceed the longest task (vector: 180 s)"
+            "must exceed the longest task (vector: 330 s)"
         ),
     )
 

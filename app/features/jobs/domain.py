@@ -42,7 +42,7 @@ class JobType(StrEnum):
 # Longest a job may stay `running` before the stuck-job sweep (limit + margin) fails it.
 # vector = the Celery hard time_limit; sketch = the whole chord
 # (3 styles x up to 4 calls x 65 s with backoff, plus queueing).
-RUN_HARD_LIMIT_S: Mapping[JobType, int] = MappingProxyType({JobType.VECTOR: 180, JobType.SKETCH: 600})
+RUN_HARD_LIMIT_S: Mapping[JobType, int] = MappingProxyType({JobType.VECTOR: 330, JobType.SKETCH: 600})
 
 
 class JobCanceled(Exception):

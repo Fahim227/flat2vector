@@ -83,7 +83,7 @@ services:
   worker-vector:
     <<: *app
     command:
-      ["celery", "-A", "app.workers.celery_app:celery_app", "worker", "-Q", "vector", "-P", "prefork", "-c", "2", "--loglevel", "INFO"]
+      ["celery", "-A", "app.workers.celery_app:celery_app", "worker", "-Q", "vector", "-P", "prefork", "-c", "${VECTOR_CONCURRENCY:-1}", "--loglevel", "INFO"]
     healthcheck: { disable: true }
     depends_on:
       redis: { condition: service_healthy }

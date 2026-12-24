@@ -91,7 +91,7 @@ Look for `job_failed` / `job_failed_unexpectedly` (`code`, `stage`, `progress`, 
 | `vectorizer_unavailable` | `starting_vectorizer` | `/tmp` not writable or full; script missing (`VECTORIZER_SCRIPT`); interpreter cannot be spawned | `vectorizer_start_failed reason=workspace` / `script_missing` / `spawn` |
 | `vectorize_failed` | `starting_vectorizer` | The script died before its first step: usually an import error (cv2, numpy, skimage) | `vectorizer_failed`, `ImportError` in `stderr_tail` |
 | `vectorize_failed` | `ink` ... `writing` | The script crashed in that step; `returncode=-9` / `signal=9` means it was killed (often out of memory) | `vectorizer_failed returncode=... last_stage=...` |
-| `vectorize_timeout` | the step it was in | Slower than 140 s | `vectorizer_timeout last_stage=...` |
+| `vectorize_timeout` | the step it was in | Slower than 300 s | `vectorizer_timeout last_stage=...` |
 | `export_failed` | `exporting` | libcairo or poppler problem | `export_failed format=...` |
 | `storage_unavailable` | `saving_files` | R2 write fails | `result_upload_failed format=... storage_key=...` |
 | `worker_lost` / `worker_timeout` | last stage saved (up to 1 s old) | Worker died or hit the hard limit | none from the runner |
@@ -106,7 +106,7 @@ docker compose -f docker-compose.prod.yml --env-file .env.prod stop worker-vecto
 docker compose -f docker-compose.prod.yml --env-file .env.prod start worker-vector
 ```
 
-While it is stopped, new vector jobs wait in the Redis `vector` queue (visible as `celery_queue_length{queue="vector"}`); they run when it starts. Verified locally: with the vector worker stopped, 68 queued jobs sat in the queue, the `VectorQueueBacklog` alert fired, and all 68 succeeded after the worker came back. A worker that is killed instead of drained loses its running job's lease: it is retried after about 3.5 minutes (`CELERY_VISIBILITY_TIMEOUT_S`) or failed by the stuck-job sweep.
+While it is stopped, new vector jobs wait in the Redis `vector` queue (visible as `celery_queue_length{queue="vector"}`); they run when it starts. Verified locally: with the vector worker stopped, 68 queued jobs sat in the queue, the `VectorQueueBacklog` alert fired, and all 68 succeeded after the worker came back. A worker that is killed instead of drained loses its running job's lease: it is retried after about 6 minutes (`CELERY_VISIBILITY_TIMEOUT_S`) or failed by the stuck-job sweep.
 
 ## Metrics
 

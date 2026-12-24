@@ -49,8 +49,8 @@ class Env:
 
 
 async def test_vector_boundary() -> None:
-    at = _running(1, JobType.VECTOR, 240)
-    over = _running(2, JobType.VECTOR, 240.001)
+    at = _running(1, JobType.VECTOR, 390)
+    over = _running(2, JobType.VECTOR, 390.001)
     env = Env([at, over])
     assert await env.sweeper.run() == [over.id]
     assert env.store.jobs[at.id].status is JobStatus.RUNNING

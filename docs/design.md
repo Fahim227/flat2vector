@@ -396,7 +396,7 @@ Jobs run on two Celery queues sized for their workload: `ai` is I/O-bound (waiti
 | Queue | Work | Concurrency | Time limits (soft / hard) | Retries |
 | --- | --- | --- | --- | --- |
 | `ai` | Gemini calls | 8 threads (I/O) | 90 s / 120 s per style | 3, exponential backoff 2 → 8 → 30 s on 429, 5xx, timeout |
-| `vector` | vectorise + export | 1 process per CPU core | 150 s / 180 s | 1, only on worker loss |
+| `vector` | vectorise + export | 1 process per CPU core | 310 s / 330 s | 1, only on worker loss |
 | `maintenance` | cleanup, usage rollup | 1 | 10 min | none |
 
 **Sketch job (flow A)**
@@ -699,7 +699,7 @@ services:
     command: celery -A app.workers.celery_app worker -Q ai -P threads -c 8
   worker-vector:
     build: { context: ., dockerfile: docker/Dockerfile.worker }   # includes OpenCV, Cairo
-    command: celery -A app.workers.celery_app worker -Q vector -P prefork -c ${VECTOR_CONCURRENCY:-2} --max-tasks-per-child 50
+    command: celery -A app.workers.celery_app worker -Q vector -P prefork -c ${VECTOR_CONCURRENCY:-1} --max-tasks-per-child 50
   beat:
     build: { context: ., dockerfile: docker/Dockerfile.worker }
     command: celery -A app.workers.celery_app beat
@@ -727,7 +727,7 @@ volumes: { pg: {} }
 | `IP_HASH_SECRET` | 32 random bytes | HMAC for client IPs |
 | `CORS_ORIGINS` | `https://flat2vector.app` | the Next.js site |
 | `FILE_TTL_HOURS` | `24` | expiry of uploads and results |
-| `VECTOR_CONCURRENCY` | `2` | vector worker processes |
+| `VECTOR_CONCURRENCY` | `1` | vector worker processes |
 
 The API image runs as a non-root user and contains no compiler; the worker image adds OpenCV and Cairo. Migrations run as a one-off `migrate` service before the API starts.
 

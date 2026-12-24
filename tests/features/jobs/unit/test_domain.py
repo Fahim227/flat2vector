@@ -269,7 +269,7 @@ def test_ensure_replay_of_expired_job_conflicts() -> None:
 
 
 def test_run_hard_limits() -> None:
-    assert RUN_HARD_LIMIT_S[JobType.VECTOR] == 180
+    assert RUN_HARD_LIMIT_S[JobType.VECTOR] == 330
     assert RUN_HARD_LIMIT_S[JobType.SKETCH] == 600
 
 

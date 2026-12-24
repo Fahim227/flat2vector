@@ -5,7 +5,7 @@ from typing import Any, Self
 
 from app.shared.errors import DomainError
 
-VECTORIZE_TIMEOUT_S = 140.0
+VECTORIZE_TIMEOUT_S = 300.0
 
 # (stage, progress) reported by the runner, in pipeline order
 LOADING_SOURCE: tuple[str, int] = ("loading_source", 2)

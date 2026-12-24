@@ -274,7 +274,7 @@ def test_negative_cost_is_rejected(env: Callable[..., None]) -> None:
 
 def test_celery_visibility_timeout_default_and_env(env: Callable[..., None]) -> None:
     env(DATABASE_URL=DB, REDIS_URL=REDIS, **BASE)
-    assert load_settings().celery_visibility_timeout_s == 210
+    assert load_settings().celery_visibility_timeout_s == 360
     env(DATABASE_URL=DB, REDIS_URL=REDIS, CELERY_VISIBILITY_TIMEOUT_S="5", **BASE)
     assert load_settings().celery_visibility_timeout_s == 5
 

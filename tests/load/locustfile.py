@@ -8,7 +8,7 @@ Targets (checked when the run ends; a miss sets a non-zero exit code):
   * POST /v1/vector-jobs p95 < 300 ms
   * GET /healthz p95 < 100 ms while SSE streams are open (SseHolder users keep them open)
 
-Settings (environment): JOB_TIMEOUT_S (180), SSE_HOLDERS_WEIGHT (0 = no idle streams),
+Settings (environment): JOB_TIMEOUT_S (330), SSE_HOLDERS_WEIGHT (0 = no idle streams),
 VECTOR_USERS_WEIGHT (10), INSECURE_TLS=1 (Caddy's internal CA),
 DOWNLOAD_CONNECT_TO ("minio:9000=127.0.0.1:9000": really fetch the redirect target, connecting to the
 second address with the first as Host header, for the local MinIO stand-in; unset = only check the 302).
@@ -27,7 +27,7 @@ from locust import HttpUser, between, events, task
 from locust.env import Environment
 from PIL import Image, ImageDraw
 
-JOB_TIMEOUT_S = float(os.environ.get("JOB_TIMEOUT_S", "180"))
+JOB_TIMEOUT_S = float(os.environ.get("JOB_TIMEOUT_S", "330"))
 SSE_HOLDERS_WEIGHT = int(os.environ.get("SSE_HOLDERS_WEIGHT", "0"))
 VECTOR_USERS_WEIGHT = int(os.environ.get("VECTOR_USERS_WEIGHT", "10"))
 INSECURE_TLS = os.environ.get("INSECURE_TLS") == "1"  # Caddy internal CA in a local trial

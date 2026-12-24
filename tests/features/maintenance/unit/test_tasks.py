@@ -65,7 +65,7 @@ def test_visibility_timeout_follows_the_setting_everywhere(test_settings: Settin
 def test_countdowns_stay_well_below_the_visibility_timeout(test_settings: Settings) -> None:
     """A task with a countdown/ETA longer than the visibility timeout is redelivered in a loop."""
     timeout = Settings.model_fields["celery_visibility_timeout_s"].default
-    assert timeout == 210
+    assert timeout == 360
     assert max(SKETCH_RETRY_BACKOFF_S) * 4 <= timeout
     app_dir = Path(container.__file__).parent
     users = {
