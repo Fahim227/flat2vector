@@ -17,5 +17,5 @@ jobs:
           script: |
             set -e
             cd /root/flat2vector
-            git pull --ff-only origin main
+            git pull --ff-only origin master
             docker compose up -d --build
