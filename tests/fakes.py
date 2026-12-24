@@ -2,7 +2,7 @@ import asyncio
 import copy
 import dataclasses
 import itertools
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
 from types import TracebackType
@@ -99,12 +99,18 @@ class InMemoryStorage:
     def __init__(self) -> None:
         self.objects: dict[str, tuple[bytes, str]] = {}
         self.fail_delete: Exception | None = None
+        self.fail_get: Exception | None = None
+        self.fail_put: Exception | None = None
         self.delete_calls: list[str] = []
 
     async def put(self, key: str, data: bytes, content_type: str) -> None:
+        if self.fail_put is not None:
+            raise self.fail_put
         self.objects[key] = (data, content_type)
 
     async def get(self, key: str) -> bytes:
+        if self.fail_get is not None:
+            raise self.fail_get
         try:
             return self.objects[key][0]
         except KeyError:
@@ -408,7 +414,9 @@ class FakeVectorizer:
         *,
         raises: Exception | None = None,
         on_call: Callable[[], Any] | None = None,
+        stages: Sequence[tuple[str, int]] = (("ink", 5), ("curves", 60), ("writing", 85)),
     ) -> None:
+        self.stages = tuple(stages)
         self.output = output or VectorOutput(svg="<svg/>", layers={"garments": 1}, accuracy=0.999)
         self.raises = raises
         self.on_call = on_call
@@ -418,9 +426,8 @@ class FakeVectorizer:
         self, image: bytes, extension: str, options: VectorOptions, on_progress: ProgressCallback
     ) -> VectorOutput:
         self.calls.append((image, extension, options))
-        on_progress("ink", 5)
-        on_progress("curves", 60)
-        on_progress("writing", 85)
+        for stage, percent in self.stages:
+            on_progress(stage, percent)
         if self.on_call is not None:
             result = self.on_call()
             if asyncio.iscoroutine(result):

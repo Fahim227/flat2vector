@@ -7,16 +7,29 @@ from app.shared.errors import DomainError
 
 VECTORIZE_TIMEOUT_S = 140.0
 
-VECTOR_STAGE_MESSAGES: Mapping[str, str] = {
+# (stage, progress) reported by the runner, in pipeline order
+LOADING_SOURCE: tuple[str, int] = ("loading_source", 2)
+STARTING_VECTORIZER: tuple[str, int] = ("starting_vectorizer", 4)
+EXPORTING: tuple[str, int] = ("exporting", 90)
+SAVING_FILES: tuple[str, int] = ("saving_files", 95)
+
+VECTOR_STAGE_MESSAGES: Mapping[str, str] = {  # pipeline order
     "preparing": "Preparing",
+    "loading_source": "Loading the image",
+    "starting_vectorizer": "Starting the vectoriser",
     "ink": "Ink",
     "centre_lines": "Centre lines",
     "stitching": "Weights, stitching, details",
     "curves": "Curves",
     "writing": "Writing SVG",
     "exporting": "Exporting files",
+    "saving_files": "Saving files",
     "done": "Done",
 }
+
+SOURCE_LOAD_FAILED = "The image could not be loaded from storage. Please try again."
+RESULT_SAVE_FAILED = "The result files could not be saved. Please try again."
+VECTORIZER_UNAVAILABLE = "The vectoriser could not be started on the server."
 
 
 class ExportFormat(StrEnum):
@@ -190,6 +203,18 @@ class SourceUnavailable(DomainError):
     code = "source_not_found"
     title = "Source not available"
     status = 404
+
+
+class StorageUnavailable(DomainError):
+    code = "storage_unavailable"
+    title = "Storage unavailable"
+    status = 503
+
+
+class VectorizerUnavailable(DomainError):
+    code = "vectorizer_unavailable"
+    title = "Vectoriser unavailable"
+    status = 500
 
 
 def result_prefix(job_id: str) -> str:

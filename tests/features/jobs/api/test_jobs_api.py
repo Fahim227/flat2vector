@@ -70,6 +70,7 @@ def _job(status: JobStatus, legacy: bool = False, sketch: bool = False) -> Job:
         job.stage, job.progress, job.finished_at = "done", 100, NOW + timedelta(seconds=30)
     if status is JobStatus.FAILED:
         job.error = JobError("vectorize_failed", "The vectoriser failed on this image.")
+        job.stage, job.progress = "curves", 60
         job.finished_at = NOW + timedelta(seconds=5)
     return job
 
@@ -180,7 +181,37 @@ async def test_get_failed(make_env: Callable[..., Env], client_for: ClientFor) -
     body = r.json()
     assert body["status"] == "failed"
     assert body["result"] is None
-    assert body["error"] == {"code": "vectorize_failed", "detail": "The vectoriser failed on this image."}
+    assert body["error"] == {
+        "code": "vectorize_failed",
+        "detail": "The vectoriser failed on this image.",
+        "stage": "curves",
+    }
+
+
+async def test_get_failed_without_a_saved_stage_has_a_null_stage(
+    make_env: Callable[..., Env], client_for: ClientFor
+) -> None:
+    env = make_env(JobStatus.FAILED)
+    env.store.jobs[JOB_ID].stage = None
+    async with client_for(env.app) as c:
+        r = await c.get(f"/v1/jobs/{JOB_ID}")
+    assert r.json()["error"]["stage"] is None
+
+
+async def test_get_failed_sketch_job_reports_its_stage(
+    make_env: Callable[..., Env], client_for: ClientFor
+) -> None:
+    env = make_env(JobStatus.FAILED, sketch=True)
+    job = env.store.jobs[JOB_ID]
+    job.error = JobError("ai_unavailable", "The AI service is unavailable.")
+    job.stage = "generating"
+    async with client_for(env.app) as c:
+        r = await c.get(f"/v1/jobs/{JOB_ID}")
+    assert r.json()["error"] == {
+        "code": "ai_unavailable",
+        "detail": "The AI service is unavailable.",
+        "stage": "generating",
+    }
 
 
 @pytest.mark.parametrize("job_id", ["job_" + "9".zfill(22), "malformed"])

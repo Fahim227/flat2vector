@@ -33,6 +33,21 @@ _SLOW_OK_BODY = _OK_BODY.replace(
     '    print(line)\n    if line.startswith("[2/6]"):\n        sys.stdout.flush()\n        time.sleep(4)\n',
 )
 
+_CRASH_MID_BODY = """
+import sys
+print("[1/6] Ink        (10x10, working at x1)")
+print("[2/6] Centre lines")
+sys.stdout.flush()
+raise RuntimeError("boom at centre lines")
+"""
+
+_KILLED_BODY = """
+import os, signal, sys
+print("[1/6] Ink        (10x10, working at x1)")
+sys.stdout.flush()
+os.kill(os.getpid(), signal.SIGKILL)
+"""
+
 _SUMMARY = """
 print("  Outlines: 24  Seams: 126  Fine lines: 58  Stitch rows: 108  Hardware: 6  Zippers: 1  Fills: 0")
 print("  Garment outer lines: 2")
@@ -47,6 +62,8 @@ _SCRIPTS = {
     "no_summary": _OK_BODY.format(summary=""),
     "fail_read": 'import sys\nsys.exit("Could not read image: x")\n',
     "crash": "raise RuntimeError('boom')\n",
+    "crash_mid": _CRASH_MID_BODY,
+    "killed": _KILLED_BODY,
     "no_output": "print('[1/6] Ink')\n",
     "slow": "import time\ntime.sleep(30)\n",
     "slow_stages": _SLOW_STAGES_BODY,

@@ -73,6 +73,29 @@ docker compose -f docker-compose.prod.yml --env-file .env.prod logs --no-log-pre
 
 Logs are JSON, so `jq -c 'select(.request_id=="req_...")'` works on the same stream. For a job: grep its `job_...` id (field `job_id`). Logs stay in Docker's json-file logs on the host; there is no log shipping.
 
+## Diagnosing a failed vector job
+
+1. `GET /v1/jobs/{id}` and read `error.code` and `error.stage` (the step the job was in). The API never has the technical detail.
+2. Find the worker's lines for the job (the `job_id` is on every line):
+
+```bash
+docker compose -f docker-compose.prod.yml --env-file .env.prod logs --no-log-prefix worker-vector | grep job_XXXX
+```
+
+Look for `job_failed` / `job_failed_unexpectedly` (`code`, `stage`, `progress`, traceback), `vectorizer_start_failed` (`reason`: `script_missing`, `workspace`, `spawn`), `vectorizer_failed` (`returncode`, `signal`, `last_stage`, `stderr_tail`, `stdout_tail`), `vectorizer_timeout`, `source_download_failed`, `result_upload_failed` and `export_failed`.
+
+| `error.code` | `error.stage` | Likely cause | Log line |
+| --- | --- | --- | --- |
+| `storage_unavailable` | `loading_source` | R2 read fails (credentials, endpoint, bucket, network) | `source_download_failed` + exception |
+| `source_not_found` | `loading_source` | Source expired or object gone | `job_failed` |
+| `vectorizer_unavailable` | `starting_vectorizer` | `/tmp` not writable or full; script missing (`VECTORIZER_SCRIPT`); interpreter cannot be spawned | `vectorizer_start_failed reason=workspace` / `script_missing` / `spawn` |
+| `vectorize_failed` | `starting_vectorizer` | The script died before its first step: usually an import error (cv2, numpy, skimage) | `vectorizer_failed`, `ImportError` in `stderr_tail` |
+| `vectorize_failed` | `ink` ... `writing` | The script crashed in that step; `returncode=-9` / `signal=9` means it was killed (often out of memory) | `vectorizer_failed returncode=... last_stage=...` |
+| `vectorize_timeout` | the step it was in | Slower than 140 s | `vectorizer_timeout last_stage=...` |
+| `export_failed` | `exporting` | libcairo or poppler problem | `export_failed format=...` |
+| `storage_unavailable` | `saving_files` | R2 write fails | `result_upload_failed format=... storage_key=...` |
+| `worker_lost` / `worker_timeout` | last stage saved (up to 1 s old) | Worker died or hit the hard limit | none from the runner |
+
 ## Drain a worker
 
 A Celery warm shutdown stops taking new tasks and finishes the running ones; the compose file gives each worker a stop grace period long enough for its longest task (vector 200 s, ai 300 s, maintenance 60 s).

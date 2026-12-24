@@ -24,6 +24,7 @@ class SketchResultOut(BaseModel):
 class JobErrorOut(BaseModel):
     code: str
     detail: str
+    stage: str | None
 
 
 class LayerOut(BaseModel):
@@ -167,7 +168,9 @@ class JobOut(BaseModel):
             created_at=job.created_at,
             finished_at=job.finished_at,
             result=result,
-            error=JobErrorOut(code=job.error.code, detail=job.error.detail) if job.error else None,
+            error=JobErrorOut(code=job.error.code, detail=job.error.detail, stage=job.stage)
+            if job.error
+            else None,
         )
 
 

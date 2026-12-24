@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 import pytest
+import structlog
 
 from app.features.jobs.domain import JobCanceled
 from app.features.vector_jobs.adapters.sketch2vector_cli import (
@@ -16,7 +17,13 @@ from app.features.vector_jobs.adapters.sketch2vector_cli import (
     parse_progress,
     parse_summary,
 )
-from app.features.vector_jobs.domain import ExportFormat, VectorizeFailed, VectorizeTimeout, VectorOptions
+from app.features.vector_jobs.domain import (
+    ExportFormat,
+    VectorizeFailed,
+    VectorizerUnavailable,
+    VectorizeTimeout,
+    VectorOptions,
+)
 from tests.features.vector_jobs.fake_scripts import write_script
 
 FULL_SUMMARY = [
@@ -201,3 +208,82 @@ async def test_job_canceled_from_on_progress_kills_the_script_fast(
     with pytest.raises(ProcessLookupError):
         os.kill(procs[0].pid, 0)
     assert set(glob.glob(pattern)) == before
+
+
+def _event(logs: list[dict[str, object]], name: str) -> dict[str, object]:
+    return next(entry for entry in logs if entry["event"] == name)
+
+
+async def test_missing_script_is_unavailable_and_nothing_is_spawned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spawned: list[object] = []
+
+    async def spy(*args: object, **kwargs: object) -> None:
+        spawned.append(args)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spy)
+    with structlog.testing.capture_logs() as logs, pytest.raises(VectorizerUnavailable):
+        await Sketch2VectorCli(tmp_path / "missing.py").vectorize(b"x", "jpg", VectorOptions(), Recorder())
+    assert _event(logs, "vectorizer_start_failed")["reason"] == "script_missing"
+    assert spawned == []
+
+
+async def test_unspawnable_interpreter_is_unavailable(tmp_path: Path) -> None:
+    cli = Sketch2VectorCli(write_script(tmp_path, "ok"), python="/nonexistent/python3")
+    with structlog.testing.capture_logs() as logs, pytest.raises(VectorizerUnavailable):
+        await cli.vectorize(b"x", "jpg", VectorOptions(), Recorder())
+    assert _event(logs, "vectorizer_start_failed")["reason"] == "spawn"
+
+
+async def test_unwritable_temp_dir_is_unavailable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    script = write_script(tmp_path, "ok")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "missing"))
+    with structlog.testing.capture_logs() as logs, pytest.raises(VectorizerUnavailable) as exc_info:
+        await Sketch2VectorCli(script).vectorize(b"x", "jpg", VectorOptions(), Recorder())
+    assert _event(logs, "vectorizer_start_failed")["reason"] == "workspace"
+    assert exc_info.value.message == "The vectoriser could not be started on the server."
+
+
+async def test_crash_mid_run_logs_the_step_and_stderr(tmp_path: Path) -> None:
+    rec = Recorder()
+    with structlog.testing.capture_logs() as logs, pytest.raises(VectorizeFailed) as exc_info:
+        await Sketch2VectorCli(write_script(tmp_path, "crash_mid")).vectorize(
+            b"x", "jpg", VectorOptions(), rec
+        )
+    assert exc_info.value.message == "The vectoriser failed on this image."
+    assert "boom" not in exc_info.value.message
+    assert [c[0] for c in rec.calls] == ["ink", "centre_lines"]
+    entry = _event(logs, "vectorizer_failed")
+    assert entry["returncode"] == 1
+    assert entry["last_stage"] == "centre_lines"
+    assert entry["signal"] is None
+    assert "boom at centre lines" in str(entry["stderr_tail"])
+
+
+async def test_killed_script_logs_the_signal(tmp_path: Path) -> None:
+    with structlog.testing.capture_logs() as logs, pytest.raises(VectorizeFailed):
+        await Sketch2VectorCli(write_script(tmp_path, "killed")).vectorize(
+            b"x", "jpg", VectorOptions(), Recorder()
+        )
+    entry = _event(logs, "vectorizer_failed")
+    assert entry["returncode"] == -9
+    assert entry["signal"] == 9
+    assert entry["last_stage"] == "ink"
+
+
+async def test_timeout_is_logged_with_the_last_step(tmp_path: Path) -> None:
+    cli = Sketch2VectorCli(write_script(tmp_path, "slow_stages"), timeout_s=0.5)
+    with structlog.testing.capture_logs() as logs, pytest.raises(VectorizeTimeout):
+        await cli.vectorize(b"x", "jpg", VectorOptions(), Recorder())
+    entry = _event(logs, "vectorizer_timeout")
+    assert entry["last_stage"] == "ink"
+    assert entry["timeout_s"] == 0.5
+
+
+async def test_success_is_logged(tmp_path: Path) -> None:
+    with structlog.testing.capture_logs() as logs:
+        await Sketch2VectorCli(write_script(tmp_path, "ok")).vectorize(
+            b"x", "jpg", VectorOptions(), Recorder()
+        )
+    assert _event(logs, "vectorizer_finished")["last_stage"] == "writing"

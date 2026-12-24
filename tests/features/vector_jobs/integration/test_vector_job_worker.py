@@ -150,12 +150,15 @@ async def test_job_runs_through_real_worker_and_script(
 
         assert [(e.type.value, e.status.value, e.stage, e.progress, e.message) for e in events] == [
             ("progress", "running", "preparing", 0, "Preparing"),
+            ("progress", "running", "loading_source", 2, "Loading the image"),
+            ("progress", "running", "starting_vectorizer", 4, "Starting the vectoriser"),
             ("progress", "running", "ink", 5, "Ink"),
             ("progress", "running", "centre_lines", 15, "Centre lines"),
             ("progress", "running", "stitching", 35, "Weights, stitching, details"),
             ("progress", "running", "curves", 60, "Curves"),
             ("progress", "running", "writing", 85, "Writing SVG"),
             ("progress", "running", "exporting", 90, "Exporting files"),
+            ("progress", "running", "saving_files", 95, "Saving files"),
             ("completed", "succeeded", "done", 100, None),
         ]
         seqs = [e.seq for e in events]

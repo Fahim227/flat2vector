@@ -86,18 +86,34 @@ class JobRunner(ABC):
             canceled = False
             error: JobError | None = None
             result: dict[str, Any] = {}
+            unexpected: Exception | None = None
             try:
                 result = await self.execute(job, stopping_callback(watch, reporter.callback))
             except JobCanceled:
                 canceled = True
             except DomainError as exc:
                 error = JobError(exc.code, exc.message)
-            except Exception:
-                log.exception("job_failed_unexpectedly")
+            except Exception as exc:
+                unexpected = exc
                 error = JobError("internal_error", "Unexpected error while processing the job.")
             finally:
                 await watch.close()
                 await reporter.close()
+            if error is not None:
+                stage, progress = reporter.reached
+                if unexpected is None:
+                    log.error(
+                        "job_failed", code=error.code, stage=stage, progress=progress, type=job.type.value
+                    )
+                else:
+                    log.error(
+                        "job_failed_unexpectedly",
+                        code=error.code,
+                        stage=stage,
+                        progress=progress,
+                        type=job.type.value,
+                        exc_info=unexpected,
+                    )
             if canceled:
                 log.info("job_stopped_by_flag")
                 await self._discard_safely(job)

@@ -1,13 +1,22 @@
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
+import pytest
+import structlog
+
 from app.features.jobs.domain import EventType, Job, JobError, JobType, ProgressEvent
+from app.features.jobs.schemas import JobOut
 from app.features.jobs.state_machine import JobStatus
 from app.features.vector_jobs.domain import (
     ALL_FORMATS,
+    RESULT_SAVE_FAILED,
+    SOURCE_LOAD_FAILED,
+    VECTORIZER_UNAVAILABLE,
     ExportFailed,
     ExportFormat,
     SourceImage,
     VectorizeFailed,
+    VectorizerUnavailable,
     VectorizeTimeout,
     VectorOptions,
     VectorOutput,
@@ -192,7 +201,8 @@ async def test_export_failure_fails_the_job() -> None:
     await env.runner.run(JOB_ID)
     assert env.job.status is JobStatus.FAILED
     assert env.job.error == JobError("export_failed", "Could not create the PDF file.")
-    assert f"results/{JOB_ID}/vector.svg" in env.storage.objects
+    assert env.job.stage == "exporting"
+    assert not [k for k in env.storage.objects if k.startswith("results/")]
 
 
 async def test_missing_exporter_is_unsupported_format() -> None:
@@ -287,19 +297,25 @@ async def test_success_publishes_progress_then_completed() -> None:
     await env.runner.run(JOB_ID)
     assert env.shape == [
         ("progress", "preparing", 0),
+        ("progress", "loading_source", 2),
+        ("progress", "starting_vectorizer", 4),
         ("progress", "ink", 5),
         ("progress", "curves", 60),
         ("progress", "writing", 85),
         ("progress", "exporting", 90),
+        ("progress", "saving_files", 95),
         ("completed", "done", 100),
     ]
-    assert [ev.seq for ev in env.events] == [1, 2, 3, 4, 5, 6]
+    assert [ev.seq for ev in env.events] == [1, 2, 3, 4, 5, 6, 7, 8, 9]
     assert [ev.message for ev in env.events] == [
         "Preparing",
+        "Loading the image",
+        "Starting the vectoriser",
         "Ink",
         "Curves",
         "Writing SVG",
         "Exporting files",
+        "Saving files",
         None,
     ]
 
@@ -421,7 +437,7 @@ async def test_canceled_before_vectorise_never_calls_the_vectorizer() -> None:
     assert env.job.status is JobStatus.CANCELED
 
 
-async def test_canceled_after_the_first_export_deletes_what_was_written() -> None:
+async def test_canceled_after_the_first_export_stores_nothing() -> None:
     env = Env(_job())
     first = env.exporters[0]
     original_export = first.export
@@ -442,7 +458,109 @@ async def test_canceled_after_the_first_export_deletes_what_was_written() -> Non
 
     env.storage.put = put  # type: ignore[method-assign]
     await env.runner.run(JOB_ID)
-    assert seen_during == [{f"results/{JOB_ID}/vector.svg"}]  # only the first export was written
+    assert seen_during == []
     assert [k for k in env.storage.objects if k.startswith(f"results/{JOB_ID}/")] == []
-    assert env.job.status is JobStatus.CANCELED
     assert len(env.exporters[1].calls) == 0
+    assert env.job.status is JobStatus.CANCELED
+
+
+def _env_missing_source() -> Env:
+    return Env(_job(), with_source=False)
+
+
+def _env_missing_object() -> Env:
+    return Env(_job(), with_object=False)
+
+
+def _env_get_fails() -> Env:
+    env = Env(_job())
+    env.storage.fail_get = RuntimeError("secret")
+    return env
+
+
+def _env_unavailable() -> Env:
+    return Env(_job(), FakeVectorizer(stages=(), raises=VectorizerUnavailable(VECTORIZER_UNAVAILABLE)))
+
+
+def _env_crash_at_centre_lines() -> Env:
+    stages = (("ink", 5), ("centre_lines", 15))
+    return Env(
+        _job(), FakeVectorizer(stages=stages, raises=VectorizeFailed("The vectoriser failed on this image."))
+    )
+
+
+def _env_timeout_at_stitching() -> Env:
+    stages = (("ink", 5), ("centre_lines", 15), ("stitching", 35))
+    return Env(_job(), FakeVectorizer(stages=stages, raises=VectorizeTimeout("slow")))
+
+
+def _env_export_fails() -> Env:
+    exporters = _exporters()
+    exporters[1] = FakeExporter(
+        ExportFormat.PDF, "application/pdf", raises=ExportFailed("Could not create the PDF file.")
+    )
+    return Env(_job(), exporters=exporters)
+
+
+def _env_exporter_missing() -> Env:
+    return Env(_job(), exporters=[e for e in _exporters() if e.format is not ExportFormat.EPS])
+
+
+def _env_put_fails() -> Env:
+    env = Env(_job())
+    env.storage.fail_put = RuntimeError("secret")
+    return env
+
+
+def _env_vectorizer_crashes() -> Env:
+    return Env(_job(), FakeVectorizer(raises=RuntimeError("secret")))
+
+
+@pytest.mark.parametrize(
+    ("make_env", "stage", "progress", "code", "detail"),
+    [
+        (_env_missing_source, "loading_source", 2, "source_not_found", None),
+        (_env_missing_object, "loading_source", 2, "source_not_found", None),
+        (_env_get_fails, "loading_source", 2, "storage_unavailable", SOURCE_LOAD_FAILED),
+        (_env_unavailable, "starting_vectorizer", 4, "vectorizer_unavailable", VECTORIZER_UNAVAILABLE),
+        (_env_crash_at_centre_lines, "centre_lines", 15, "vectorize_failed", None),
+        (_env_timeout_at_stitching, "stitching", 35, "vectorize_timeout", None),
+        (_env_export_fails, "exporting", 90, "export_failed", None),
+        (_env_exporter_missing, "exporting", 90, "unsupported_format", None),
+        (_env_put_fails, "saving_files", 95, "storage_unavailable", RESULT_SAVE_FAILED),
+        (_env_vectorizer_crashes, "writing", 85, "internal_error", None),
+    ],
+)
+async def test_failure_reports_the_step(
+    make_env: Callable[[], Env], stage: str, progress: int, code: str, detail: str | None
+) -> None:
+    env = make_env()
+    await env.runner.run(JOB_ID)
+    job = env.job
+    assert job.status is JobStatus.FAILED
+    assert (job.stage, job.progress) == (stage, progress)
+    assert job.error is not None
+    assert job.error.code == code
+    if detail is not None:
+        assert job.error.detail == detail
+    assert "secret" not in job.error.detail
+    last = env.events[-1]
+    assert (last.type, last.stage) == (EventType.FAILED, stage)
+    out = JobOut.from_domain(job).error
+    assert out is not None
+    assert out.stage == stage
+
+
+async def test_storage_failures_are_logged_with_the_key() -> None:
+    env = _env_get_fails()
+    with structlog.testing.capture_logs() as logs:
+        await env.runner.run(JOB_ID)
+    event = next(e for e in logs if e["event"] == "source_download_failed")
+    assert event["storage_key"] == SOURCE_KEY
+
+    env = _env_put_fails()
+    with structlog.testing.capture_logs() as logs:
+        await env.runner.run(JOB_ID)
+    event = next(e for e in logs if e["event"] == "result_upload_failed")
+    assert event["format"] == "svg"
+    assert event["storage_key"] == f"results/{JOB_ID}/vector.svg"

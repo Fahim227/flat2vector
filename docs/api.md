@@ -4,7 +4,7 @@ What the API does **today**, as built. `docs/design.md` describes the target des
 
 - **Base URL (local):** `http://localhost:8002`
 - **Interactive docs:** `http://localhost:8002/docs` (Swagger), schema at `/openapi.json`. Both are **off when `ENV=production`** (404); the schema is committed as `docs/openapi.json` (regenerate with `make openapi`, a test fails when it is stale) for generating the web app's TypeScript client
-- **Last updated:** slice B8 (tag `b8`) plus the `R2_PUBLIC_ENDPOINT` setting (post-B8)
+- **Last updated:** slice B8 (tag `b8`) plus the `R2_PUBLIC_ENDPOINT` setting and vector-job step reporting (post-B8)
 
 | Method | Path | Purpose | Since |
 | --- | --- | --- | --- |
@@ -220,13 +220,17 @@ A vector conversion runs the project's `sketch2vector_v3.py`; a sketch job asks 
 **Job failures are not HTTP errors.** `GET /v1/jobs/{job_id}` still returns `200`; the job has `status: "failed"` and an `error`:
 
 ```json
-{ "code": "vectorize_timeout", "detail": "…" }
+{ "code": "vectorize_failed", "detail": "The vectoriser failed on this image.", "stage": "curves" }
 ```
+
+`stage` is the step the job was in when it failed (same values as the stage tables below; `null` if the job failed before any stage was saved). For `worker_lost` / `worker_timeout` it is the last stage saved, which can be up to a second behind. Technical detail (exit code, signal, stderr) is never in the API; it is in the worker logs, keyed by `job_id` (see `docs/runbook.md`).
 
 | `error.code` | When |
 | --- | --- |
 | `source_not_found` | The upload (or, for a vector job, the sketch option) expired or its file is gone by the time the worker starts. For a sketch job: the photo is gone |
-| `vectorize_failed` | The vectoriser exited with an error |
+| `storage_unavailable` | The image could not be read from storage (`loading_source`) or the result files could not be written (`saving_files`); usually temporary |
+| `vectorizer_unavailable` | The server could not start the vectoriser (script missing, temporary directory not writable, interpreter not startable). A server problem, not the image |
+| `vectorize_failed` | The vectoriser exited with an error; `stage` says in which of its steps |
 | `vectorize_timeout` | The vectoriser ran longer than 140 s |
 | `export_failed` | Creating the PDF, EPS, PNG or ZIP file failed |
 | `unsupported_format` | The server has no exporter for a requested format (a server misconfiguration, not a client error) |
@@ -580,11 +584,11 @@ curl -s localhost:8002/v1/jobs/job_e8zIrDllhjOfXy1EWFIYaz
 | `events_url` | Path of the live progress stream for this job (`/v1/jobs/{id}/events`) |
 | `type` | `vector` or `sketch` |
 | `status` | See the status table above |
-| `stage` | `null` while queued, then the stages in the events section (`preparing` … `done`) |
+| `stage` | `null` while queued, then the stages in the events section (`preparing` … `done`); on a failed job, the step that failed |
 | `progress` | 0–100 |
 | `created_at`, `finished_at` | `finished_at` is `null` until the job is terminal |
 | `result` | Only when `succeeded`; fields below |
-| `error` | Only when `failed`: `{code, detail}` |
+| `error` | Only when `failed`: `{code, detail, stage}` |
 | `result.files` | Each produced format (in the order svg, pdf, eps, png, zip) → its download path |
 | `result.garments` | Number of garments found, or `null` (jobs stored before B4) |
 | `result.layers` | List of `{name, paths}` for the layers the SVG has, in the order below; layers with no paths are left out. `null` for jobs stored before B4 |
@@ -770,10 +774,33 @@ x-request-id: req_FsgRS9MIO7w7Wdpj4x0HrI
 - **404** `not_found` — unknown, malformed or expired job id.
 - **429** `rate_limited` — counts against the shared `reads` limit (120 a minute).
 
+**A failed job** (real run: `VECTORIZER_SCRIPT` on the vector worker pointed at a file that does not exist; the job stopped in the `starting_vectorizer` step):
+
+```json
+{
+  "id": "job_8bLPBXtRxf27YfVVIpgTi3",
+  "events_url": "/v1/jobs/job_8bLPBXtRxf27YfVVIpgTi3/events",
+  "type": "vector",
+  "status": "failed",
+  "stage": "starting_vectorizer",
+  "progress": 4,
+  "created_at": "2026-12-24T05:46:04Z",
+  "finished_at": "2026-12-24T05:46:04Z",
+  "result": null,
+  "error": {
+    "code": "vectorizer_unavailable",
+    "detail": "The vectoriser could not be started on the server.",
+    "stage": "starting_vectorizer"
+  }
+}
+```
+
+The worker log for the same job has `vectorizer_start_failed reason=script_missing` and `job_failed`, both with the `job_id`.
+
 **A job that got stuck.** If a worker dies and the job is not picked up again, a sweep that runs every 5 minutes fails any job that has been `running` longer than its limit (vector 3 min, sketch 10 min) plus one minute. The job then reads (real answer, with the job forced into a stuck state in the database):
 
 ```json
-{"id":"job_hsPmf8St35nl2XNVST50lP","events_url":"/v1/jobs/job_hsPmf8St35nl2XNVST50lP/events","type":"vector","status":"failed","stage":null,"progress":0,"created_at":"2026-12-14T16:36:20Z","finished_at":"2026-12-14T16:36:22Z","result":null,"error":{"code":"worker_timeout","detail":"The job took too long and was stopped."}}
+{"id":"job_hsPmf8St35nl2XNVST50lP","events_url":"/v1/jobs/job_hsPmf8St35nl2XNVST50lP/events","type":"vector","status":"failed","stage":null,"progress":0,"created_at":"2026-12-14T16:36:20Z","finished_at":"2026-12-14T16:36:22Z","result":null,"error":{"code":"worker_timeout","detail":"The job took too long and was stopped.","stage":null}}
 ```
 
 and its events stream ends with `event: failed` and `"message":"The job took too long and was stopped."`.
@@ -783,7 +810,7 @@ and its events stream ends with `event: failed` and `"message":"The job took too
 Live progress of a job as **Server-Sent Events** (`text/event-stream`). It works for any job, in any state. The stream ends by itself after the last event, so a client that is not an `EventSource` can simply read until the connection closes.
 
 ```bash
-curl -N -i localhost:8002/v1/jobs/job_e8zIrDllhjOfXy1EWFIYaz/events
+curl -N -i localhost:8002/v1/jobs/job_7hrTNpJcS3sSVGRSAkeyun/events
 ```
 
 A real run for `jacket_1.jpeg` with all five formats, connected right after the job was created (the worker had not started yet, so the first event is the database snapshot with `id: 0`):
@@ -791,39 +818,51 @@ A real run for `jacket_1.jpeg` with all five formats, connected right after the 
 ```
 id: 0
 event: progress
-data: {"seq":0,"type":"progress","status":"queued","stage":null,"progress":0,"message":null,"job_url":"/v1/jobs/job_e8zIrDllhjOfXy1EWFIYaz"}
+data: {"seq":0,"type":"progress","status":"queued","stage":null,"progress":0,"message":null,"job_url":"/v1/jobs/job_7hrTNpJcS3sSVGRSAkeyun"}
 
 id: 1
 event: progress
-data: {"seq":1,"type":"progress","status":"running","stage":"preparing","progress":0,"message":"Preparing","job_url":"/v1/jobs/job_e8zIrDllhjOfXy1EWFIYaz"}
+data: {"seq":1,"type":"progress","status":"running","stage":"preparing","progress":0,"message":"Preparing","job_url":"/v1/jobs/job_7hrTNpJcS3sSVGRSAkeyun"}
 
 id: 2
 event: progress
-data: {"seq":2,"type":"progress","status":"running","stage":"ink","progress":5,"message":"Ink","job_url":"/v1/jobs/job_e8zIrDllhjOfXy1EWFIYaz"}
+data: {"seq":2,"type":"progress","status":"running","stage":"loading_source","progress":2,"message":"Loading the image","job_url":"/v1/jobs/job_7hrTNpJcS3sSVGRSAkeyun"}
 
 id: 3
 event: progress
-data: {"seq":3,"type":"progress","status":"running","stage":"centre_lines","progress":15,"message":"Centre lines","job_url":"/v1/jobs/job_e8zIrDllhjOfXy1EWFIYaz"}
+data: {"seq":3,"type":"progress","status":"running","stage":"starting_vectorizer","progress":4,"message":"Starting the vectoriser","job_url":"/v1/jobs/job_7hrTNpJcS3sSVGRSAkeyun"}
 
 id: 4
 event: progress
-data: {"seq":4,"type":"progress","status":"running","stage":"stitching","progress":35,"message":"Weights, stitching, details","job_url":"/v1/jobs/job_e8zIrDllhjOfXy1EWFIYaz"}
+data: {"seq":4,"type":"progress","status":"running","stage":"ink","progress":5,"message":"Ink","job_url":"/v1/jobs/job_7hrTNpJcS3sSVGRSAkeyun"}
 
 id: 5
 event: progress
-data: {"seq":5,"type":"progress","status":"running","stage":"curves","progress":60,"message":"Curves","job_url":"/v1/jobs/job_e8zIrDllhjOfXy1EWFIYaz"}
+data: {"seq":5,"type":"progress","status":"running","stage":"centre_lines","progress":15,"message":"Centre lines","job_url":"/v1/jobs/job_7hrTNpJcS3sSVGRSAkeyun"}
 
 id: 6
 event: progress
-data: {"seq":6,"type":"progress","status":"running","stage":"writing","progress":85,"message":"Writing SVG","job_url":"/v1/jobs/job_e8zIrDllhjOfXy1EWFIYaz"}
+data: {"seq":6,"type":"progress","status":"running","stage":"stitching","progress":35,"message":"Weights, stitching, details","job_url":"/v1/jobs/job_7hrTNpJcS3sSVGRSAkeyun"}
 
 id: 7
 event: progress
-data: {"seq":7,"type":"progress","status":"running","stage":"exporting","progress":90,"message":"Exporting files","job_url":"/v1/jobs/job_e8zIrDllhjOfXy1EWFIYaz"}
+data: {"seq":7,"type":"progress","status":"running","stage":"curves","progress":60,"message":"Curves","job_url":"/v1/jobs/job_7hrTNpJcS3sSVGRSAkeyun"}
 
 id: 8
+event: progress
+data: {"seq":8,"type":"progress","status":"running","stage":"writing","progress":85,"message":"Writing SVG","job_url":"/v1/jobs/job_7hrTNpJcS3sSVGRSAkeyun"}
+
+id: 9
+event: progress
+data: {"seq":9,"type":"progress","status":"running","stage":"exporting","progress":90,"message":"Exporting files","job_url":"/v1/jobs/job_7hrTNpJcS3sSVGRSAkeyun"}
+
+id: 10
+event: progress
+data: {"seq":10,"type":"progress","status":"running","stage":"saving_files","progress":95,"message":"Saving files","job_url":"/v1/jobs/job_7hrTNpJcS3sSVGRSAkeyun"}
+
+id: 11
 event: completed
-data: {"seq":8,"type":"completed","status":"succeeded","stage":"done","progress":100,"message":null,"job_url":"/v1/jobs/job_e8zIrDllhjOfXy1EWFIYaz"}
+data: {"seq":11,"type":"completed","status":"succeeded","stage":"done","progress":100,"message":null,"job_url":"/v1/jobs/job_7hrTNpJcS3sSVGRSAkeyun"}
 ```
 
 After the `completed` event the server closes the connection.
@@ -834,7 +873,7 @@ After the `completed` event the server closes the connection.
 | --- | --- | --- |
 | `progress` | The job is queued or running; `stage` and `progress` moved | no |
 | `completed` | The job succeeded; download from `result.files` on the job | yes |
-| `failed` | The job failed; `message` is the error detail (`GET /v1/jobs/{job_id}` has the error `code`) | yes |
+| `failed` | The job failed; `message` is the error detail and `stage` is the step that failed (`GET /v1/jobs/{job_id}` has the error `code`) | yes |
 | `canceled` | The job was canceled with `POST /v1/jobs/{job_id}/cancel` (`message` is `null`) | yes |
 
 **`data` fields** (single-line JSON)
@@ -854,12 +893,15 @@ After the `completed` event the server closes the connection.
 | Event | `stage` | `progress` | `message` |
 | --- | --- | --- | --- |
 | progress | `preparing` | 0 | Preparing |
+| progress | `loading_source` | 2 | Loading the image |
+| progress | `starting_vectorizer` | 4 | Starting the vectoriser |
 | progress | `ink` | 5 | Ink |
 | progress | `centre_lines` | 15 | Centre lines |
 | progress | `stitching` | 35 | Weights, stitching, details |
 | progress | `curves` | 60 | Curves |
 | progress | `writing` | 85 | Writing SVG |
-| progress | `exporting` | 90 | Exporting files (the vectoriser has finished; PDF, EPS, PNG and ZIP are made and every file is stored) |
+| progress | `exporting` | 90 | Exporting files (the vectoriser has finished; PDF, EPS, PNG and ZIP are made) |
+| progress | `saving_files` | 95 | Saving files (every file is stored) |
 | completed | `done` | 100 | `null` |
 
 `done` / 100 arrives only with the `completed` event (before B4 there was also a `done` progress event). A failed job ends with a `failed` event that keeps the stage and progress it had reached. Progress events are rate limited (about 4 a second) and several quick updates of the same stage are merged, but a stage is never skipped.
@@ -1001,3 +1043,4 @@ curl -s localhost:8002/v1/config
 | B7 | `POST /v1/jobs/{job_id}/cancel`, the `canceled` event, the `worker_timeout` job error, an hourly cleanup of expired jobs, uploads and files, and a bucket expiry rule (`scripts/apply_lifecycle.py`). Deviations from `docs/design.md` and the build guide: cancel shares the `reads` limit and answers `202` with the job; the Celery task id is the job id (no new column); `worker_timeout` limits are vector 180 s and sketch 600 s plus 60 s; `CELERY_VISIBILITY_TIMEOUT_S` (default 210 s) means a job whose worker crashed is retried after about 3.5 minutes; an upload is kept while any job still references it; the budget is charged in full when a running sketch job is canceled or swept; the examples come from the built-in fake generator and test images |
 | B8 | No new endpoints. Security headers on every response, `/docs`, `/redoc` and `/openapi.json` return 404 when `ENV=production`, `docs/openapi.json` exported, internal-only `/metrics` (not part of the API), settings `SENTRY_DSN` and `METRICS_PORT`, `CORS_ORIGINS` may not be `*` in production. Behaviour of every endpoint is unchanged. The security-header example comes from a real run through Caddy (local, `localhost`, internal CA) |
 | post-B8 | New setting `R2_PUBLIC_ENDPOINT`: the host used in signed links (`preview_url`, `image_url`, file redirects) so a browser can open them. The dev compose now publishes MinIO on port 9000. No endpoint or response-shape change |
+| post-B8 (steps) | New vector stages `loading_source`, `starting_vectorizer` and `saving_files`; `error.stage` on every failed job; job error codes `storage_unavailable` and `vectorizer_unavailable`. Files are now stored only after every export has worked (an export failure leaves no files). No endpoint, request or database change. The cancel example's swept-job body was edited to add `"stage": null`, not recaptured; the other new examples come from a real run |

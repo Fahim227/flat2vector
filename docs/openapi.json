@@ -1015,12 +1015,24 @@
           "detail": {
             "type": "string",
             "title": "Detail"
+          },
+          "stage": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stage"
           }
         },
         "type": "object",
         "required": [
           "code",
-          "detail"
+          "detail",
+          "stage"
         ],
         "title": "JobErrorOut"
       },

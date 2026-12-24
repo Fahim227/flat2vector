@@ -2,15 +2,19 @@ import asyncio
 import re
 import sys
 import tempfile
+import time
 from collections.abc import Iterable
 from pathlib import Path
+from typing import NoReturn
 
 import structlog
 
 from app.features.jobs.ports import ProgressCallback
 from app.features.vector_jobs.domain import (
     VECTORIZE_TIMEOUT_S,
+    VECTORIZER_UNAVAILABLE,
     VectorizeFailed,
+    VectorizerUnavailable,
     VectorizeTimeout,
     VectorOptions,
     VectorOutput,
@@ -39,6 +43,7 @@ _SUMMARY_PATTERNS: dict[str, re.Pattern[str]] = {
 }
 _ACCURACY_RE = re.compile(r"F1 (\d+(?:\.\d+)?)%")
 _STDERR_TAIL_BYTES = 4096
+_STDOUT_TAIL_LINES = 20
 
 
 def build_args(options: VectorOptions) -> list[str]:
@@ -92,34 +97,58 @@ class Sketch2VectorCli:
     async def vectorize(
         self, image: bytes, extension: str, options: VectorOptions, on_progress: ProgressCallback
     ) -> VectorOutput:
-        with tempfile.TemporaryDirectory(prefix="f2v-vector-") as tmp:
+        start = time.monotonic()
+        if not self._script.is_file():
+            log.error("vectorizer_start_failed", reason="script_missing", script=str(self._script))
+            raise VectorizerUnavailable(VECTORIZER_UNAVAILABLE)
+        try:
+            tmp_obj = tempfile.TemporaryDirectory(prefix="f2v-vector-", ignore_cleanup_errors=True)
+        except OSError as exc:
+            _workspace_failed(exc)
+        with tmp_obj as tmp:
             tmpdir = Path(tmp)
             in_path = tmpdir / f"in.{extension}"
             out_path = tmpdir / "out.svg"
-            await asyncio.to_thread(in_path.write_bytes, image)
-            proc = await asyncio.create_subprocess_exec(
-                self._python,
-                "-u",
-                str(self._script),
-                str(in_path),
-                "-o",
-                str(out_path),
-                *build_args(options),
-                "--report",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=tmpdir,
-            )
+            try:
+                await asyncio.to_thread(in_path.write_bytes, image)
+            except OSError as exc:
+                _workspace_failed(exc)
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    self._python,
+                    "-u",
+                    str(self._script),
+                    str(in_path),
+                    "-o",
+                    str(out_path),
+                    *build_args(options),
+                    "--report",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    cwd=tmpdir,
+                )
+            except OSError as exc:
+                log.error(
+                    "vectorizer_start_failed",
+                    reason="spawn",
+                    python=self._python,
+                    script=str(self._script),
+                    error=repr(exc),
+                )
+                raise VectorizerUnavailable(VECTORIZER_UNAVAILABLE) from None
             stdout_lines: list[str] = []
             stderr_tail = b""
+            last_stage: str | None = None
 
             async def read_stdout() -> None:
+                nonlocal last_stage
                 assert proc.stdout is not None
                 async for raw in proc.stdout:
                     line = raw.decode("utf-8", errors="replace").rstrip()
                     stdout_lines.append(line)
                     progress = parse_progress(line)
                     if progress is not None:
+                        last_stage = progress[0]
                         on_progress(*progress)
 
             async def read_stderr() -> None:
@@ -128,6 +157,12 @@ class Sketch2VectorCli:
                 while chunk := await proc.stderr.read(4096):
                     stderr_tail = (stderr_tail + chunk)[-_STDERR_TAIL_BYTES:]
 
+            def elapsed() -> float:
+                return round(time.monotonic() - start, 2)
+
+            def stdout_tail() -> str:
+                return "\n".join(stdout_lines[-_STDOUT_TAIL_LINES:])
+
             try:
                 try:
                     async with asyncio.timeout(self._timeout_s):
@@ -135,19 +170,40 @@ class Sketch2VectorCli:
                         await proc.wait()
                 except TimeoutError:
                     await _kill(proc)
+                    log.error(
+                        "vectorizer_timeout",
+                        timeout_s=self._timeout_s,
+                        last_stage=last_stage,
+                        elapsed_s=elapsed(),
+                        stderr_tail=stderr_tail.decode("utf-8", errors="replace"),
+                        stdout_tail=stdout_tail(),
+                    )
                     raise VectorizeTimeout(f"Vectorising took longer than {self._timeout_s:g} s.") from None
             finally:
                 await _kill(proc)  # covers cancellation and a raising on_progress
 
             stderr_text = stderr_tail.decode("utf-8", errors="replace")
             unreadable = "Could not read image" in stderr_text
-            if proc.returncode != 0 or unreadable or not _has_output(out_path):
-                log.error("vectorizer_failed", returncode=proc.returncode, stderr_tail=stderr_text)
+            output_present = _has_output(out_path)
+            if proc.returncode != 0 or unreadable or not output_present:
+                returncode = proc.returncode
+                log.error(
+                    "vectorizer_failed",
+                    returncode=returncode,
+                    signal=(-returncode if returncode is not None and returncode < 0 else None),
+                    last_stage=last_stage,
+                    output_present=output_present,
+                    unreadable=unreadable,
+                    elapsed_s=elapsed(),
+                    stderr_tail=stderr_text,
+                    stdout_tail=stdout_tail(),
+                )
                 if unreadable:
                     raise VectorizeFailed("The image could not be read by the vectoriser.")
                 raise VectorizeFailed("The vectoriser failed on this image.")
 
             svg = await asyncio.to_thread(out_path.read_text, "utf-8")
+        log.info("vectorizer_finished", elapsed_s=round(time.monotonic() - start, 2), last_stage=last_stage)
         layers = parse_summary(stdout_lines)
         if not layers:
             log.warning("vectorizer_summary_missing")
@@ -155,6 +211,11 @@ class Sketch2VectorCli:
         if accuracy is None:
             log.warning("vectorizer_accuracy_missing")
         return VectorOutput(svg=svg, layers=layers, accuracy=accuracy)
+
+
+def _workspace_failed(exc: OSError) -> NoReturn:
+    log.error("vectorizer_start_failed", reason="workspace", tmp_root=tempfile.gettempdir(), error=repr(exc))
+    raise VectorizerUnavailable(VECTORIZER_UNAVAILABLE) from None
 
 
 def _has_output(path: Path) -> bool:
