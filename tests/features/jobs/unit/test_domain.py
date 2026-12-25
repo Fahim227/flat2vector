@@ -1,3 +1,4 @@
+import base64
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -8,9 +9,11 @@ from app.features.jobs.domain import (
     RUN_HARD_LIMIT_S,
     EventType,
     IdempotencyConflict,
+    InvalidCursor,
     InvalidJobTransition,
     Job,
     JobCanceled,
+    JobCursor,
     JobError,
     JobType,
     ProgressEvent,
@@ -277,3 +280,49 @@ def test_job_canceled_is_not_a_domain_error() -> None:
     exc = JobCanceled(JOB_ID)
     assert not isinstance(exc, DomainError)
     assert exc.job_id == JOB_ID
+
+
+def test_new_stores_client_id_hash_and_defaults_to_none() -> None:
+    assert _job().client_id_hash is None
+    job = Job.new(
+        id=JOB_ID,
+        type=JobType.VECTOR,
+        upload_id="u",
+        params={},
+        client_ip_hash="h",
+        now=NOW,
+        ttl=timedelta(hours=1),
+        client_id_hash="c" * 64,
+    )
+    assert job.client_id_hash == "c" * 64
+
+
+def test_cursor_round_trip() -> None:
+    cursor = JobCursor(NOW.replace(microsecond=0), JOB_ID)
+    encoded = cursor.encode()
+    assert "=" not in encoded
+    assert JobCursor.decode(encoded) == cursor
+
+
+def _b64(text: str) -> str:
+    return base64.urlsafe_b64encode(text.encode()).rstrip(b"=").decode()
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "",
+        "!!!",
+        _b64("abc"),
+        _b64(f"-5:{JOB_ID}"),
+        _b64("1:not_a_job"),
+        _b64(f"99999999999999999999:{JOB_ID}"),
+        _b64(f"1.5:{JOB_ID}"),
+        base64.urlsafe_b64encode(b"\xff\xfe:x").decode(),
+    ],
+)
+def test_cursor_decode_rejects_garbage(raw: str) -> None:
+    with pytest.raises(InvalidCursor) as exc:
+        JobCursor.decode(raw)
+    assert exc.value.status == 400
+    assert exc.value.code == "invalid_cursor"

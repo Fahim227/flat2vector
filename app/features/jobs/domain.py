@@ -1,9 +1,11 @@
+import base64
+import binascii
 import hashlib
 import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from types import MappingProxyType
 from typing import Any, Self
@@ -21,11 +23,21 @@ IDEMPOTENCY_EXPIRED = "This Idempotency-Key belongs to a job that has expired. U
 
 CANCEL_NOT_ALLOWED = "Only a queued or running job can be canceled."
 
+LIST_LIMIT_DEFAULT = 20
+LIST_LIMIT_MAX = 100
+INVALID_CURSOR = "The cursor is not valid. Start again without it."
+
 
 class IdempotencyConflict(DomainError):
     code = "idempotency_conflict"
     title = "Idempotency key reused"
     status = 409
+
+
+class InvalidCursor(DomainError):
+    code = "invalid_cursor"
+    title = "Invalid cursor"
+    status = 400
 
 
 def request_fingerprint(payload: Mapping[str, Any]) -> str:
@@ -87,6 +99,7 @@ class Job:
     sketch_option_id: str | None = None
     idempotency_key: str | None = None
     request_hash: str | None = None
+    client_id_hash: str | None = None
 
     @classmethod
     def new(
@@ -102,6 +115,7 @@ class Job:
         sketch_option_id: str | None = None,
         idempotency_key: str | None = None,
         request_hash: str | None = None,
+        client_id_hash: str | None = None,
     ) -> Self:
         if (idempotency_key is None) != (request_hash is None):
             raise ValueError("idempotency_key and request_hash must be given together")
@@ -127,6 +141,7 @@ class Job:
             sketch_option_id=sketch_option_id,
             idempotency_key=idempotency_key,
             request_hash=request_hash,
+            client_id_hash=client_id_hash,
         )
 
     def ensure_replay_of(self, request_hash: str, *, now: datetime) -> None:
@@ -161,6 +176,46 @@ class Job:
 
     def is_expired(self, now: datetime) -> bool:
         return now >= self.expires_at
+
+
+@dataclass(frozen=True)
+class JobCursor:
+    created_at: datetime  # aware UTC, whole seconds
+    id: str
+
+    def encode(self) -> str:
+        raw = f"{int(self.created_at.timestamp())}:{self.id}"
+        return base64.urlsafe_b64encode(raw.encode()).rstrip(b"=").decode()
+
+    @classmethod
+    def decode(cls, raw: str) -> Self:
+        try:
+            text = base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)).decode("ascii")
+            epoch_s, sep, job_id = text.partition(":")
+            if not sep or not epoch_s.isascii() or not epoch_s.isdigit() or not JOB_ID_RE.fullmatch(job_id):
+                raise ValueError("malformed cursor")
+            created_at = datetime.fromtimestamp(int(epoch_s), tz=UTC)
+        except (ValueError, binascii.Error, OverflowError, OSError) as exc:
+            raise InvalidCursor(INVALID_CURSOR) from exc
+        return cls(created_at=created_at, id=job_id)
+
+
+@dataclass(frozen=True)
+class JobListQuery:
+    client_id_hash: str
+    now: datetime
+    limit: int  # rows to return (the repository is asked for limit + 1)
+    statuses: frozenset[JobStatus] | None = None
+    type: JobType | None = None
+    created_after: datetime | None = None  # inclusive
+    created_before: datetime | None = None  # exclusive
+    after: JobCursor | None = None
+
+
+@dataclass(frozen=True)
+class JobPage:
+    items: list[Job]
+    next_cursor: str | None
 
 
 class EventType(StrEnum):

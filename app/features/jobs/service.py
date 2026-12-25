@@ -1,10 +1,20 @@
 import asyncio
 import re
 from collections.abc import AsyncGenerator, Callable
+from datetime import UTC, datetime
 
 import structlog
 
-from app.features.jobs.domain import CANCEL_NOT_ALLOWED, JOB_ID_RE, Job, ProgressEvent
+from app.features.jobs.domain import (
+    CANCEL_NOT_ALLOWED,
+    JOB_ID_RE,
+    Job,
+    JobCursor,
+    JobListQuery,
+    JobPage,
+    JobType,
+    ProgressEvent,
+)
 from app.features.jobs.ports import JobQueue, JobsUnitOfWork, ProgressBus, ProgressBusUnavailable
 from app.features.jobs.state_machine import JobStatus
 from app.features.jobs.stopping import JobStopNotifier
@@ -31,6 +41,38 @@ class JobQueryService:
         if job is None or job.is_expired(self._clock.now()):
             raise NotFound("Job not found")
         return job
+
+    async def list(
+        self,
+        *,
+        client_id_hash: str,
+        statuses: frozenset[JobStatus] | None,
+        type: JobType | None,
+        created_after: datetime | None,
+        created_before: datetime | None,
+        limit: int,
+        cursor: str | None,
+    ) -> JobPage:
+        after = JobCursor.decode(cursor) if cursor is not None else None
+        after_utc = created_after.astimezone(UTC) if created_after is not None else None
+        before_utc = created_before.astimezone(UTC) if created_before is not None else None
+        if after_utc is not None and before_utc is not None and after_utc >= before_utc:
+            return JobPage([], None)
+        query = JobListQuery(
+            client_id_hash=client_id_hash,
+            now=self._clock.now(),
+            limit=limit,
+            statuses=statuses,
+            type=type,
+            created_after=after_utc,
+            created_before=before_utc,
+            after=after,
+        )
+        async with self._uow() as uow:
+            rows = await uow.jobs.list_for_client(query, limit + 1)
+        items = rows[:limit]
+        next_cursor = JobCursor(items[-1].created_at, items[-1].id).encode() if len(rows) > limit else None
+        return JobPage(items, next_cursor)
 
     def sign_image(self, key: str) -> str:
         """An inline (not download) URL, for an <img>."""

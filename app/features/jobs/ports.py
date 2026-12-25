@@ -3,7 +3,7 @@ from contextlib import AbstractAsyncContextManager
 from datetime import datetime
 from typing import Protocol
 
-from app.features.jobs.domain import Job, JobType, ProgressEvent
+from app.features.jobs.domain import Job, JobListQuery, JobType, ProgressEvent
 from app.shared.ports import UnitOfWork
 
 ProgressCallback = Callable[[str, int], None]
@@ -24,6 +24,11 @@ class JobRepository(Protocol):
     async def save(self, job: Job) -> None: ...
 
     async def find_by_idempotency(self, client_ip_hash: str, key: str) -> Job | None: ...
+
+    async def list_for_client(self, query: JobListQuery, fetch: int) -> list[Job]:
+        """Jobs with client_id_hash == query.client_id_hash, expires_at > query.now and the query's filters,
+        ordered created_at DESC, id DESC, after query.after if set; at most `fetch` rows."""
+        ...
 
     async def lock_running_started_before(self, job_type: JobType, cutoff: datetime, limit: int) -> list[Job]:
         """Running jobs of job_type with started_at < cutoff, oldest first, locked.

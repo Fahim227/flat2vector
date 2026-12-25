@@ -4,7 +4,7 @@ from typing import Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, field_serializer
 
-from app.features.jobs.domain import Job, JobType, ProgressEvent
+from app.features.jobs.domain import Job, JobPage, JobType, ProgressEvent
 from app.features.jobs.state_machine import JobStatus
 
 
@@ -172,6 +172,98 @@ class JobOut(BaseModel):
             if job.error
             else None,
         )
+
+
+class JobSourceOut(BaseModel):
+    type: Literal["upload", "sketch_option"]
+    upload_id: str
+    sketch_option_id: str | None
+
+
+def _source(job: Job) -> JobSourceOut:
+    """Read params first: the sketch_option_id column is nulled when the sketch job is deleted."""
+    if job.type is JobType.VECTOR:
+        raw = job.params.get("source")
+        if isinstance(raw, dict) and raw.get("type") == "sketch_option":
+            option_id = raw.get("sketch_option_id")
+            if isinstance(option_id, str):
+                return JobSourceOut(type="sketch_option", upload_id=job.upload_id, sketch_option_id=option_id)
+        if job.sketch_option_id is not None:
+            return JobSourceOut(
+                type="sketch_option", upload_id=job.upload_id, sketch_option_id=job.sketch_option_id
+            )
+    return JobSourceOut(type="upload", upload_id=job.upload_id, sketch_option_id=None)
+
+
+class JobSummaryOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    url: str
+    events_url: str
+    type: Literal["vector", "sketch"]
+    status: Literal["queued", "running", "succeeded", "failed", "canceled"]
+    stage: str | None
+    progress: int
+    created_at: datetime
+    started_at: datetime | None
+    finished_at: datetime | None
+    expires_at: datetime
+    source: JobSourceOut
+    files: dict[str, str] | None
+    sketch_options: int | None
+    error: JobErrorOut | None
+
+    @field_serializer("created_at", "expires_at")
+    def _serialize_required_time(self, value: datetime) -> str:
+        return _iso(value)
+
+    @field_serializer("started_at", "finished_at")
+    def _serialize_optional_time(self, value: datetime | None) -> str | None:
+        return _iso(value) if value is not None else None
+
+    @classmethod
+    def from_domain(cls, job: Job) -> Self:
+        files: dict[str, str] | None = None
+        sketch_options: int | None = None
+        if job.status is JobStatus.SUCCEEDED and job.result is not None:
+            if job.type is JobType.SKETCH:
+                options = job.result.get("options")
+                sketch_options = len(options) if isinstance(options, list) else None
+            else:
+                raw_files = job.result.get("files")
+                if isinstance(raw_files, dict):
+                    files = {fmt: f"/v1/jobs/{job.id}/files/{fmt}" for fmt in _ordered_files(raw_files)}
+        return cls(
+            id=job.id,
+            url=f"/v1/jobs/{job.id}",
+            events_url=f"/v1/jobs/{job.id}/events",
+            type=job.type.value,
+            status=job.status.value,
+            stage=job.stage,
+            progress=job.progress,
+            created_at=job.created_at,
+            started_at=job.started_at,
+            finished_at=job.finished_at,
+            expires_at=job.expires_at,
+            source=_source(job),
+            files=files,
+            sketch_options=sketch_options,
+            error=JobErrorOut(code=job.error.code, detail=job.error.detail, stage=job.stage)
+            if job.error
+            else None,
+        )
+
+
+class JobListOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[JobSummaryOut]
+    next_cursor: str | None
+
+    @classmethod
+    def from_page(cls, page: JobPage) -> Self:
+        return cls(items=[JobSummaryOut.from_domain(j) for j in page.items], next_cursor=page.next_cursor)
 
 
 class ProgressEventOut(BaseModel):

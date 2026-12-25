@@ -11,7 +11,9 @@ from app.features.sketch_jobs.domain import AiBudgetUnavailable, PhotoSource, Sk
 from app.features.sketch_jobs.service import SketchJobService, SketchOptionQueryService
 from app.main import create_app
 from app.shared.config import Settings
+from app.shared.http.client_id import hash_client_id
 from app.shared.http.rate_limit import RecordingRateLimiter
+from tests.conftest import TEST_IP_SECRET
 from tests.fakes import (
     FakeAiBudget,
     FakeClock,
@@ -301,3 +303,36 @@ async def test_option_read_is_rate_limited(test_settings: Settings, client_for: 
     r = await client.get(f"/v1/sketch-options/{OPT}")
     assert r.status_code == 429
     assert r.json()["detail"] == "You can make 1 requests a minute. Try again in 1 min."
+
+
+CLIENT_ID = "A" * 22
+
+
+async def test_client_id_header_sets_the_owner(env: Env, client_for: ClientFor) -> None:
+    r = await client_for(env.app).post("/v1/sketch-jobs", json=_body(), headers={"X-Client-Id": CLIENT_ID})
+    assert r.status_code == 202
+    assert env.store.jobs[r.json()["id"]].client_id_hash == hash_client_id(CLIENT_ID, TEST_IP_SECRET)
+
+
+async def test_no_client_id_header_leaves_no_owner(env: Env, client_for: ClientFor) -> None:
+    r = await client_for(env.app).post("/v1/sketch-jobs", json=_body())
+    assert env.store.jobs[r.json()["id"]].client_id_hash is None
+
+
+@pytest.mark.parametrize("value", ["short", "x" * 65, "a" * 21 + "!"])
+async def test_bad_client_id_is_422_and_no_job(env: Env, client_for: ClientFor, value: str) -> None:
+    before = set(env.store.jobs)
+    r = await client_for(env.app).post("/v1/sketch-jobs", json=_body(), headers={"X-Client-Id": value})
+    assert r.status_code == 422
+    assert r.json()["errors"][0]["loc"] == ["header", "X-Client-Id"]
+    assert set(env.store.jobs) == before
+    assert env.limiter.hits == []
+
+
+async def test_replay_with_another_client_id_keeps_the_first_owner(env: Env, client_for: ClientFor) -> None:
+    c = client_for(env.app)
+    key = {"Idempotency-Key": "owner-k"}
+    first = await c.post("/v1/sketch-jobs", json=_body(), headers={**key, "X-Client-Id": CLIENT_ID})
+    second = await c.post("/v1/sketch-jobs", json=_body(), headers={**key, "X-Client-Id": "B" * 22})
+    assert second.json()["id"] == first.json()["id"]
+    assert env.store.jobs[first.json()["id"]].client_id_hash == hash_client_id(CLIENT_ID, TEST_IP_SECRET)

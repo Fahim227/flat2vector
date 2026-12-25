@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 import app.features.sketch_jobs.adapters.sql_repository  # noqa: F401  (registers SketchOptionRow for the FK)
 from app.features.jobs.adapters.sql_repository import SqlJobsUnitOfWork
-from app.features.jobs.domain import Job, JobError, JobType
+from app.features.jobs.domain import Job, JobCursor, JobError, JobListQuery, JobType
 from app.features.jobs.ports import DuplicateIdempotencyKey
 from app.features.jobs.state_machine import JobStatus
 from app.features.uploads.adapters.sql_repository import SqlUploadsUnitOfWork  # registers UploadRow (FK)
@@ -262,3 +262,102 @@ async def test_lock_running_started_before_skips_rows_locked_elsewhere(
             async with asyncio.timeout(5):  # would hang on a plain FOR UPDATE
                 found = await other.jobs.lock_running_started_before(JobType.VECTOR, cutoff, 10)
             assert job.id not in [j.id for j in found]
+
+
+OWNER = "ow" * 32
+
+
+def _owner() -> str:
+    """A fresh owner per test: the database is shared by the tests of this module."""
+    return f"owner-{next(_counter)}".ljust(64, "0")
+
+
+def _owned(upload_id: str, *, owner: str | None = OWNER, at: datetime = NOW, **kw: object) -> Job:
+    job = _job(upload_id)
+    job.client_id_hash = owner
+    job.created_at = at
+    job.expires_at = at + timedelta(hours=24)
+    for name, value in kw.items():
+        setattr(job, name, value)
+    return job
+
+
+def _query(owner: str = OWNER, **kw: object) -> JobListQuery:
+    args: dict[str, object] = {"client_id_hash": owner, "now": NOW, "limit": 20}
+    args.update(kw)
+    return JobListQuery(**args)  # type: ignore[arg-type]
+
+
+async def _list(factory: async_sessionmaker[AsyncSession], query: JobListQuery, fetch: int = 50) -> list[Job]:
+    async with SqlJobsUnitOfWork(factory) as uow:
+        return await uow.jobs.list_for_client(query, fetch)
+
+
+async def test_client_id_hash_round_trip_survives_saves(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    job = _owned(await _upload(session_factory))
+    await _commit(session_factory, job)
+    async with SqlJobsUnitOfWork(session_factory) as uow:
+        loaded = await uow.jobs.get(job.id)
+        assert loaded is not None and loaded.client_id_hash == OWNER
+        loaded.transition_to(JobStatus.RUNNING, now=NOW)  # what a runner, cancel or sweep does
+        await uow.jobs.save(loaded)
+        await uow.commit()
+    async with SqlJobsUnitOfWork(session_factory) as uow:
+        again = await uow.jobs.get(job.id)
+    assert again is not None
+    assert again.client_id_hash == OWNER
+    assert again.status is JobStatus.RUNNING
+
+
+async def test_list_scopes_to_owner_and_skips_expired(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    upload_id = await _upload(session_factory)
+    owner = _owner()
+    mine = _owned(upload_id, owner=owner)
+    for job in (
+        mine,
+        _owned(upload_id, owner="other" * 12),
+        _owned(upload_id, owner=None),
+        _owned(upload_id, owner=owner, at=NOW - timedelta(hours=25)),
+        _owned(upload_id, owner=owner, at=NOW - timedelta(hours=24)),  # expires_at == now
+    ):
+        await _commit(session_factory, job)
+    found = await _list(session_factory, _query(owner))
+    assert [j.id for j in found] == [mine.id]
+    assert found[0] == mine
+
+
+async def test_list_filters(session_factory: async_sessionmaker[AsyncSession]) -> None:
+    upload_id = await _upload(session_factory)
+    o = _owner()
+    a = _owned(upload_id, owner=o, at=NOW - timedelta(minutes=3))
+    b = _owned(upload_id, owner=o, at=NOW - timedelta(minutes=2), status=JobStatus.RUNNING)
+    c = _owned(
+        upload_id, owner=o, at=NOW - timedelta(minutes=1), status=JobStatus.SUCCEEDED, type=JobType.SKETCH
+    )
+    for job in (a, b, c):
+        await _commit(session_factory, job)
+    assert [j.id for j in await _list(session_factory, _query(o))] == [c.id, b.id, a.id]
+    active = _query(o, statuses=frozenset({JobStatus.QUEUED, JobStatus.RUNNING}))
+    assert [j.id for j in await _list(session_factory, active)] == [b.id, a.id]
+    assert [j.id for j in await _list(session_factory, _query(o, type=JobType.SKETCH))] == [c.id]
+    window = _query(o, created_after=b.created_at, created_before=c.created_at)  # inclusive, exclusive
+    assert [j.id for j in await _list(session_factory, window)] == [b.id]
+
+
+async def test_list_keyset_across_equal_created_at_and_fetch(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    upload_id = await _upload(session_factory)
+    o = _owner()
+    jobs = [_owned(upload_id, owner=o) for _ in range(5)]  # same created_at
+    for job in jobs:
+        await _commit(session_factory, job)
+    expected = sorted((j.id for j in jobs), reverse=True)
+    assert [j.id for j in await _list(session_factory, _query(o), fetch=3)] == expected[:3]
+    cursor = JobCursor(NOW, expected[2])
+    rest = await _list(session_factory, _query(o, after=cursor), fetch=10)
+    assert [j.id for j in rest] == expected[3:]

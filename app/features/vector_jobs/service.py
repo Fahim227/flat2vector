@@ -20,6 +20,7 @@ class CreateVectorJob:
     client_ip_hash: str
     options: VectorOptions = field(default_factory=VectorOptions)
     idempotency_key: str | None = None
+    client_id_hash: str | None = None
 
 
 class VectorJobService:
@@ -68,6 +69,7 @@ class VectorJobService:
             sketch_option_id=source.sketch_option_id,
             idempotency_key=cmd.idempotency_key,
             request_hash=request_hash if cmd.idempotency_key is not None else None,
+            client_id_hash=cmd.client_id_hash,
         )
         try:
             async with self._uow() as uow:

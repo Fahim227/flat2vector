@@ -27,6 +27,7 @@ class CreateSketchJob:
     client_ip_hash: str
     params: SketchParams = field(default_factory=SketchParams)
     idempotency_key: str | None = None
+    client_id_hash: str | None = None
 
 
 class SketchJobService:
@@ -93,6 +94,7 @@ class SketchJobService:
             ttl=self._ttl,
             idempotency_key=cmd.idempotency_key,
             request_hash=request_hash if cmd.idempotency_key is not None else None,
+            client_id_hash=cmd.client_id_hash,
         )
         try:
             async with self._uow() as uow:

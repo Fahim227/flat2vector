@@ -11,7 +11,9 @@ from app.features.vector_jobs.domain import ExportFormat, SourceImage, VectorOpt
 from app.features.vector_jobs.service import VectorJobService
 from app.main import create_app
 from app.shared.config import Settings
+from app.shared.http.client_id import hash_client_id
 from app.shared.http.rate_limit import RecordingRateLimiter
+from tests.conftest import TEST_IP_SECRET
 from tests.fakes import (
     FakeClock,
     FakeIds,
@@ -275,3 +277,35 @@ async def test_bad_idempotency_key_is_422(env: Env, client_for: ClientFor, key: 
 async def test_64_char_key_is_accepted(env: Env, client_for: ClientFor) -> None:
     r = await client_for(env.app).post("/v1/vector-jobs", json=_body(), headers={"Idempotency-Key": "k" * 64})
     assert r.status_code == 202
+
+
+CLIENT_ID = "A" * 22
+
+
+async def test_client_id_header_sets_the_owner(env: Env, client_for: ClientFor) -> None:
+    r = await client_for(env.app).post("/v1/vector-jobs", json=_body(), headers={"X-Client-Id": CLIENT_ID})
+    assert r.status_code == 202
+    assert env.store.jobs[r.json()["id"]].client_id_hash == hash_client_id(CLIENT_ID, TEST_IP_SECRET)
+
+
+async def test_no_client_id_header_leaves_no_owner(env: Env, client_for: ClientFor) -> None:
+    r = await client_for(env.app).post("/v1/vector-jobs", json=_body())
+    assert env.store.jobs[r.json()["id"]].client_id_hash is None
+
+
+@pytest.mark.parametrize("value", ["short", "x" * 65, "a" * 21 + "!"])
+async def test_bad_client_id_is_422_and_no_job(env: Env, client_for: ClientFor, value: str) -> None:
+    r = await client_for(env.app).post("/v1/vector-jobs", json=_body(), headers={"X-Client-Id": value})
+    assert r.status_code == 422
+    assert r.json()["errors"][0]["loc"] == ["header", "X-Client-Id"]
+    assert env.store.jobs == {}
+    assert env.limiter.hits == []
+
+
+async def test_replay_with_another_client_id_keeps_the_first_owner(env: Env, client_for: ClientFor) -> None:
+    c = client_for(env.app)
+    key = {"Idempotency-Key": "owner-k"}
+    first = await c.post("/v1/vector-jobs", json=_body(), headers={**key, "X-Client-Id": CLIENT_ID})
+    second = await c.post("/v1/vector-jobs", json=_body(), headers={**key, "X-Client-Id": "B" * 22})
+    assert second.json()["id"] == first.json()["id"]
+    assert env.store.jobs[first.json()["id"]].client_id_hash == hash_client_id(CLIENT_ID, TEST_IP_SECRET)

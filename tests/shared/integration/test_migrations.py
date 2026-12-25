@@ -67,6 +67,17 @@ def _jobs_request_hash(insp: Inspector) -> tuple[bool, bool] | None:
     return None if col is None else (bool(col["nullable"]), isinstance(col["type"], Text))
 
 
+def _jobs_client_id_hash(insp: Inspector) -> tuple[bool, bool, bool] | None:
+    if not insp.has_table("jobs"):
+        return None
+    cols = {c["name"]: c for c in insp.get_columns("jobs")}
+    col = cols.get("client_id_hash")
+    if col is None:
+        return None
+    has_index = "ix_jobs_client_id_hash_created_at" in {str(i["name"]) for i in insp.get_indexes("jobs")}
+    return bool(col["nullable"]), isinstance(col["type"], Text), has_index
+
+
 def _ai_usage_schema(insp: Inspector) -> tuple[bool, dict[str, tuple[bool, str]], list[str]]:
     if not insp.has_table("ai_usage_daily"):
         return False, {}, []
@@ -111,6 +122,7 @@ async def test_upgrade_head_then_downgrade_base(database_url: str, env: Callable
         "error_detail",
         "idempotency_key",
         "request_hash",
+        "client_id_hash",
         "started_at",
         "finished_at",
     }
@@ -119,6 +131,7 @@ async def test_upgrade_head_then_downgrade_base(database_url: str, env: Callable
         "ix_jobs_status_created_at",
         "ix_jobs_expires_at",
         "ix_jobs_client_ip_hash_idempotency_key",
+        "ix_jobs_client_id_hash_created_at",
     } <= set(indexes)
     assert set(fks) == {
         ("fk_jobs_upload_id_uploads", "uploads"),
@@ -133,6 +146,7 @@ async def test_upgrade_head_then_downgrade_base(database_url: str, env: Callable
     assert uniques == ["uq_sketch_options_job_id_style"]
 
     assert await _inspect(database_url, _jobs_request_hash) == (True, True)
+    assert await _inspect(database_url, _jobs_client_id_hash) == (True, True, True)
     exists, cols, pk = await _inspect(database_url, _ai_usage_schema)
     assert exists
     assert cols == {
@@ -141,6 +155,13 @@ async def test_upgrade_head_then_downgrade_base(database_url: str, env: Callable
         "estimated_cost_usd": (False, "numeric(10,4)"),
     }
     assert pk == ["day"]
+
+    await asyncio.to_thread(command.downgrade, cfg, "0005")
+    assert await _inspect(database_url, _jobs_client_id_hash) is None
+    assert await _inspect(database_url, _jobs_request_hash) == (True, True)  # request_hash remains
+    exists, _, indexes, _ = await _inspect(database_url, _jobs_schema)
+    assert exists
+    assert "ix_jobs_client_id_hash_created_at" not in indexes
 
     await asyncio.to_thread(command.downgrade, cfg, "0004")
     assert await _inspect(database_url, _jobs_request_hash) is None

@@ -1,14 +1,14 @@
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import ForeignKey, Index, SmallInteger, Text, select
+from sqlalchemy import ForeignKey, Index, SmallInteger, Text, select, text, tuple_
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.types import DateTime
 
-from app.features.jobs.domain import Job, JobError, JobType
+from app.features.jobs.domain import Job, JobError, JobListQuery, JobType
 from app.features.jobs.ports import DuplicateIdempotencyKey
 from app.features.jobs.state_machine import JobStatus
 from app.shared.db.base import Base
@@ -22,6 +22,13 @@ class JobRow(Base):
     __table_args__ = (
         Index("ix_jobs_status_created_at", "status", "created_at"),
         Index(IDEMPOTENCY_INDEX, "client_ip_hash", "idempotency_key", unique=True),
+        Index(
+            "ix_jobs_client_id_hash_created_at",
+            "client_id_hash",
+            "created_at",
+            "id",
+            postgresql_where=text("client_id_hash IS NOT NULL"),
+        ),
     )
 
     id: Mapped[str] = mapped_column(Text, primary_key=True)
@@ -44,6 +51,7 @@ class JobRow(Base):
     idempotency_key: Mapped[str | None] = mapped_column(Text)
     request_hash: Mapped[str | None] = mapped_column(Text)
     client_ip_hash: Mapped[str] = mapped_column(Text)
+    client_id_hash: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -67,6 +75,7 @@ def _to_row(job: Job) -> JobRow:
         idempotency_key=job.idempotency_key,
         request_hash=job.request_hash,
         client_ip_hash=job.client_ip_hash,
+        client_id_hash=job.client_id_hash,
         created_at=job.created_at,
         started_at=job.started_at,
         finished_at=job.finished_at,
@@ -94,6 +103,7 @@ def _to_domain(row: JobRow) -> Job:
         sketch_option_id=row.sketch_option_id,
         idempotency_key=row.idempotency_key,
         request_hash=row.request_hash,
+        client_id_hash=row.client_id_hash,
     )
 
 
@@ -118,6 +128,26 @@ class SqlJobRepository:
             )
         ).scalar_one_or_none()
         return _to_domain(row) if row is not None else None
+
+    async def list_for_client(self, query: JobListQuery, fetch: int) -> list[Job]:
+        stmt = select(JobRow).where(
+            JobRow.client_id_hash == query.client_id_hash, JobRow.expires_at > query.now
+        )
+        if query.statuses:
+            stmt = stmt.where(JobRow.status.in_([s.value for s in query.statuses]))
+        if query.type is not None:
+            stmt = stmt.where(JobRow.type == query.type.value)
+        if query.created_after is not None:
+            stmt = stmt.where(JobRow.created_at >= query.created_after)
+        if query.created_before is not None:
+            stmt = stmt.where(JobRow.created_at < query.created_before)
+        if query.after is not None:
+            stmt = stmt.where(
+                tuple_(JobRow.created_at, JobRow.id) < tuple_(query.after.created_at, query.after.id)
+            )
+        stmt = stmt.order_by(JobRow.created_at.desc(), JobRow.id.desc()).limit(fetch)
+        rows = (await self._session.execute(stmt)).scalars()
+        return [_to_domain(row) for row in rows]
 
     async def lock_running_started_before(self, job_type: JobType, cutoff: datetime, limit: int) -> list[Job]:
         rows = (

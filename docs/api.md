@@ -4,7 +4,7 @@ What the API does **today**, as built. `docs/design.md` describes the target des
 
 - **Base URL (local):** `http://localhost:8002`
 - **Interactive docs:** `http://localhost:8002/docs` (Swagger), schema at `/openapi.json`. Both are **off when `ENV=production`** (404); the schema is committed as `docs/openapi.json` (regenerate with `make openapi`, a test fails when it is stale) for generating the web app's TypeScript client
-- **Last updated:** slice B8 (tag `b8`) plus the `R2_PUBLIC_ENDPOINT` setting, vector-job step reporting and longer vector time limits (post-B8)
+- **Last updated:** slice B8 (tag `b8`) plus the `R2_PUBLIC_ENDPOINT` setting, vector-job step reporting and longer vector time limits (post-B8), and the job list `GET /v1/jobs` (post-B8)
 
 | Method | Path | Purpose | Since |
 | --- | --- | --- | --- |
@@ -16,6 +16,7 @@ What the API does **today**, as built. `docs/design.md` describes the target des
 | POST | `/v1/sketch-jobs` | Start AI flat sketches from a garment photo | B5 |
 | GET | `/v1/sketch-options/{option_id}` | One AI sketch with its image link | B5 |
 | POST | `/v1/vector-jobs` | Start converting an upload or an AI sketch option to SVG, PDF, EPS, PNG and ZIP | B2 |
+| GET | `/v1/jobs` | List this client's jobs: running ones and history (last 24 h) | post-B8 |
 | GET | `/v1/jobs/{job_id}` | Poll a job's status and result | B2 |
 | GET | `/v1/jobs/{job_id}/files/{format}` | Download a finished job's file | B2 |
 | GET | `/v1/jobs/{job_id}/events` | Live job progress (Server-Sent Events) | B3 |
@@ -42,13 +43,14 @@ What the API does **today**, as built. `docs/design.md` describes the target des
 
 | Status | `code` | When |
 | --- | --- | --- |
+| 400 | `invalid_cursor` | `GET /v1/jobs` got a `cursor` it cannot decode. Start again without it |
 | 400 | `invalid_image` | Empty file, file can't be decoded, wrong dimensions, too many pixels |
 | 404 | `not_found` | Unknown or expired resource |
 | 409 | `invalid_state` | Files requested before the job succeeded, or cancel of a job that already finished |
 | 409 | `idempotency_conflict` | An `Idempotency-Key` was reused with a different request, on the other job endpoint, or after its job expired |
 | 413 | `file_too_large` | File over 20 MB, or request body over 21 MB |
 | 415 | `unsupported_media_type` | File bytes are not JPG or PNG |
-| 422 | `validation_error` | Missing or invalid request field or `Idempotency-Key` header; the body adds `errors: [{loc, msg, type}]` |
+| 422 | `validation_error` | Missing or invalid request field, query parameter, `Idempotency-Key` or `X-Client-Id` header; the body adds `errors: [{loc, msg, type}]` |
 | 429 | `rate_limited` | Too many requests from this IP; carries `Retry-After` |
 | 500 | `internal_error` | Unexpected server error (details only in the logs) |
 | 503 | `service_unavailable` | `/readyz` when a dependency is down; `POST /v1/sketch-jobs` when the AI budget store is unreachable |
@@ -78,11 +80,13 @@ x-request-id: req_Ch1k6s8XNPWgCJFRFi7rDx
 | uploads | `POST /v1/uploads` | 30 per hour | `RATE_LIMIT_UPLOADS_PER_HOUR` |
 | sketch jobs | `POST /v1/sketch-jobs` | 5 per day | `RATE_LIMIT_SKETCH_JOBS_PER_DAY` |
 | vector jobs | `POST /v1/vector-jobs` | 30 per hour | `RATE_LIMIT_VECTOR_JOBS_PER_HOUR` |
-| reads | `GET /v1/jobs/{id}`, `/v1/jobs/{id}/events`, `/v1/jobs/{id}/files/{format}`, `POST /v1/jobs/{id}/cancel`, `/v1/uploads/{id}`, `/v1/sketch-options/{id}` | 120 per minute (shared) | `RATE_LIMIT_READS_PER_MINUTE` |
+| reads | `GET /v1/jobs`, `GET /v1/jobs/{id}`, `/v1/jobs/{id}/events`, `/v1/jobs/{id}/files/{format}`, `POST /v1/jobs/{id}/cancel`, `/v1/uploads/{id}`, `/v1/sketch-options/{id}` | 120 per minute (shared) | `RATE_LIMIT_READS_PER_MINUTE` |
 
 `/healthz`, `/readyz` and `/v1/config` are not limited. Every response to a request that was checked against a limit (any status) carries `RateLimit-Limit` (the limit) and `RateLimit-Remaining` (what is left after this request). A `404` after the limit check still counts as a request. If the limit store (Redis) is down the API lets the request through and sends no `RateLimit-*` headers.
 
 **Idempotency.** `POST /v1/sketch-jobs` and `POST /v1/vector-jobs` accept an optional `Idempotency-Key` header: 1 to 64 visible ASCII characters (no spaces; anything else is `422`). Keys are scoped to the client IP and shared by both endpoints. Sending the same key with the same request returns the same job (`202`, same `id` and `Location`, its current state) without creating a job, spending a rate-limit slot or AI budget, or sending `RateLimit-*` headers. The request is compared after validation, so an omitted field equals its explicit default; a different body, a different endpoint, or a different order of `styles` is `409 idempotency_conflict`. A key lives as long as its job (`FILE_TTL_HOURS`, 24 h); after that it is `409` too, until it is reused with a fresh key. `POST /v1/uploads` takes no key.
+
+**Client id.** There are no accounts, so a job list belongs to an anonymous client id. The web app generates it once per browser (`crypto.randomUUID()`, or 16 or more random bytes as base64url), keeps it in `localStorage` and sends it in the `X-Client-Id` header on `POST /v1/vector-jobs`, `POST /v1/sketch-jobs` and `GET /v1/jobs`. Format: 22 to 64 characters from `A-Z a-z 0-9 _ -` (a UUID with its dashes is 36 characters and fits). It is a secret: anyone who has it can list that client's jobs, the same trust model as job ids. It is per browser: clearing site data or using another device starts an empty list (the jobs still work by id). On the two create endpoints it is optional; a job created without it works as before but never appears in any list. A malformed value is `422 validation_error` with `loc: ["header", "X-Client-Id"]` and no job is created. `GET /v1/jobs` requires it. The server stores only an HMAC of it, never the value, and never logs it. It is not part of the idempotency check: a replay returns the first job and never changes its owner. See also [`api-jobs-history.md`](api-jobs-history.md).
 
 **Times** are UTC, ISO 8601 with a `Z` suffix (`2026-12-11T11:55:47Z`).
 
@@ -249,6 +253,8 @@ A vector conversion runs the project's `sketch2vector_v3.py`; a sketch job asks 
 
 Starts drawing flat sketches of the garment in a photo with Google Gemini: one AI image per requested style. It works for any upload, whatever its `declared_kind`.
 
+**Client id.** Optional `X-Client-Id` header (see Conventions): with it, the job appears in `GET /v1/jobs` for that client.
+
 **On by default** (`AI_ENABLED`, default `true`); with `AI_ENABLED=false` it answers `503 ai_disabled`. Without a `GEMINI_API_KEY` the worker draws built-in fake sketches; production refuses to start with AI on and no key. `GET /v1/config` tells a UI whether it is on.
 
 **Limits.** 5 requests per day per IP (`RATE_LIMIT_SKETCH_JOBS_PER_DAY`), and a **daily AI budget** (`AI_DAILY_BUDGET_USD`, default 5.00, UTC day) counted in generated images at `AI_COST_PER_IMAGE_USD` (default 0.039 per image; the fake generator is charged the same price so the cap behaves the same in development). A request holds one image per requested style (3 by default) when it is accepted; when the job ends the images actually stored are charged and the rest is released. When the hold does not fit, the answer is `503 ai_budget_exhausted` with `Retry-After` set to the seconds until 00:00 UTC, and no job is created; `POST /v1/vector-jobs` keeps working. If the budget store is unreachable the answer is `503 service_unavailable` (the budget fails closed). `AI_COST_PER_IMAGE_USD=0` turns the budget off in practice.
@@ -289,7 +295,7 @@ curl -si -X POST localhost:8002/v1/sketch-jobs -H 'Content-Type: application/jso
 }
 ```
 
-**Errors:** 404 `not_found` (unknown, malformed or expired upload), 409 `idempotency_conflict`, 422 `validation_error`, 429 `rate_limited`, 503 `ai_disabled`, 503 `ai_budget_exhausted`, 503 `service_unavailable`.
+**Errors:** 404 `not_found` (unknown, malformed or expired upload), 409 `idempotency_conflict`, 422 `validation_error` (also a bad `X-Client-Id`), 429 `rate_limited`, 503 `ai_disabled`, 503 `ai_budget_exhausted`, 503 `service_unavailable`.
 
 The sixth request of the day from one IP (real capture; the first five were `202`):
 
@@ -403,6 +409,8 @@ curl -s localhost:8002/v1/sketch-options/opt_iapj2Lm2YF7lnHSQmg9d7g
 
 Starts converting an upload, or an AI sketch option, to a layered SVG and the other formats you ask for. It works for uploads declared `flat_sketch` and also for uploads declared `photo`.
 
+**Client id.** Optional `X-Client-Id` header (see Conventions): with it, the job appears in `GET /v1/jobs` for that client.
+
 **Request** — `application/json`
 
 | Field | Type | Required | Notes |
@@ -511,7 +519,305 @@ A key of 65 characters:
 
 Five parallel requests with one new key all returned the same job id and left one row in the database.
 
-**Errors:** 404 `not_found` (unknown or expired upload; or unknown, malformed or expired sketch option, `detail: "Sketch option not found"`), 409 `idempotency_conflict`, 422 `validation_error` (for example a missing `source`, an invalid option or a bad `Idempotency-Key`), 429 `rate_limited` (same body shape as above, title "Too many vector jobs").
+**Errors:** 404 `not_found` (unknown or expired upload; or unknown, malformed or expired sketch option, `detail: "Sketch option not found"`), 409 `idempotency_conflict`, 422 `validation_error` (for example a missing `source`, an invalid option, a bad `Idempotency-Key` or a bad `X-Client-Id`), 429 `rate_limited` (same body shape as above, title "Too many vector jobs").
+
+## GET /v1/jobs
+
+Lists **the calling client's** jobs (vector conversions and AI sketch jobs), newest first, with their status. It serves both "running jobs" (`?status=queued&status=running`) and the conversion history. Frontend guide with recipes: [`api-jobs-history.md`](api-jobs-history.md).
+
+The caller is identified by the `X-Client-Id` header (see Conventions, "Client id"). Only jobs created with the same client id are listed; jobs created without one are never listed. Jobs live `FILE_TTL_HOURS` (24 h) after creation and are deleted with their files, so the history covers the last 24 hours. `GET /v1/jobs/{job_id}` is unchanged and needs no client id.
+
+| Parameter | In | Type | Default | Notes |
+| --- | --- | --- | --- | --- |
+| `X-Client-Id` | header | string | required | 22 to 64 characters of `A-Za-z0-9_-`. Missing or malformed is `422` |
+| `status` | query, repeatable | `queued` \| `running` \| `succeeded` \| `failed` \| `canceled` | all | `?status=queued&status=running` is the active jobs. Unknown value is `422` |
+| `type` | query | `vector` \| `sketch` | both | Unknown value is `422` |
+| `created_after` | query | ISO 8601 datetime **with offset** (`Z` or `+01:00`) | none | Inclusive (`created_at >= value`). No offset is `422` |
+| `created_before` | query | same | none | Exclusive (`created_at < value`). If `created_after >= created_before` the answer is an empty page, not an error |
+| `limit` | query | integer 1 to 100 | 20 | Anything else is `422` |
+| `cursor` | query | string, up to 64 characters | none | The `next_cursor` of the previous page. Not decodable is `400 invalid_cursor` |
+
+**Order and pages.** Jobs are ordered by `created_at` descending, then by `id` descending (`created_at` has one-second resolution, so the id breaks ties and a page never repeats or skips a job). The page has at most `limit` items. `next_cursor` is a string when more jobs follow and `null` on the last page (a last page that is exactly `limit` long also has `null`). The cursor does not contain the filters: send the same `status`, `type`, `created_after` and `created_before` again with it. A job created while you page appears at the top the next time you load the first page; it is never duplicated in later pages. A cursor stays usable after its job was deleted. Treat the cursor as an opaque string.
+
+**200** is always returned for a valid request; an empty list is `{"items": [], "next_cursor": null}`. Each item is a summary, not the full job:
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `id` | string | The job id |
+| `url` | string | `/v1/jobs/{id}`: the full job (layers, accuracy, signed sketch image links) |
+| `events_url` | string | `/v1/jobs/{id}/events` (live progress) |
+| `type` | `"vector"` \| `"sketch"` | |
+| `status` | string | `queued`, `running`, `succeeded`, `failed` or `canceled` |
+| `stage` | string \| null | Current or last stage; `null` while queued |
+| `progress` | integer | 0 to 100 |
+| `created_at` | string | UTC, `Z` suffix |
+| `started_at` | string \| null | Start of the latest attempt; `null` while queued |
+| `finished_at` | string \| null | `null` until the job ends |
+| `expires_at` | string | When the job and its files are deleted |
+| `source` | object | `{type, upload_id, sketch_option_id}`. `type` is `upload` (a photo or sketch the user uploaded) or `sketch_option` (a vector job made from an AI sketch). `upload_id` is always the original upload; `sketch_option_id` is set only for `sketch_option` |
+| `files` | object \| null | Vector job that `succeeded`: `{format: "/v1/jobs/{id}/files/{format}"}` in the order svg, pdf, eps, png, zip. These are API paths that redirect to a signed link when requested, not signed links. Otherwise `null` |
+| `sketch_options` | integer \| null | Sketch job that `succeeded`: how many sketches were made. Otherwise `null`. Image links are not in the list: open `url` for them |
+| `error` | object \| null | `{code, detail, stage}` when `failed`, else `null` |
+
+### Examples (real run against the local stack)
+
+One client id (`zGNGkOZM9emOsKKC0CqBFg`), four jobs created with it (three vector jobs, one sketch job) and one more vector job created without the header. The first page, two items (`next_cursor` is set because more jobs follow):
+
+```bash
+curl -s "localhost:8002/v1/jobs?limit=2" -H "X-Client-Id: zGNGkOZM9emOsKKC0CqBFg"
+```
+
+```json
+{
+  "items": [
+    {
+      "id": "job_ygp6e9UkNVKUNKVatrNrhd",
+      "url": "/v1/jobs/job_ygp6e9UkNVKUNKVatrNrhd",
+      "events_url": "/v1/jobs/job_ygp6e9UkNVKUNKVatrNrhd/events",
+      "type": "vector",
+      "status": "succeeded",
+      "stage": "done",
+      "progress": 100,
+      "created_at": "2026-12-24T08:46:05Z",
+      "started_at": "2026-12-24T08:46:45Z",
+      "finished_at": "2026-12-24T08:47:04Z",
+      "expires_at": "2026-12-25T08:46:05Z",
+      "source": {
+        "type": "upload",
+        "upload_id": "upl_dbfIPTcSoSoHB81xOm2M1H",
+        "sketch_option_id": null
+      },
+      "files": {
+        "svg": "/v1/jobs/job_ygp6e9UkNVKUNKVatrNrhd/files/svg"
+      },
+      "sketch_options": null,
+      "error": null
+    },
+    {
+      "id": "job_EfVwqi7Ji667ZVZJ8GCZFG",
+      "url": "/v1/jobs/job_EfVwqi7Ji667ZVZJ8GCZFG",
+      "events_url": "/v1/jobs/job_EfVwqi7Ji667ZVZJ8GCZFG/events",
+      "type": "vector",
+      "status": "succeeded",
+      "stage": "done",
+      "progress": 100,
+      "created_at": "2026-12-24T08:46:05Z",
+      "started_at": "2026-12-24T08:47:04Z",
+      "finished_at": "2026-12-24T08:47:25Z",
+      "expires_at": "2026-12-25T08:46:05Z",
+      "source": {
+        "type": "upload",
+        "upload_id": "upl_dbfIPTcSoSoHB81xOm2M1H",
+        "sketch_option_id": null
+      },
+      "files": {
+        "svg": "/v1/jobs/job_EfVwqi7Ji667ZVZJ8GCZFG/files/svg",
+        "pdf": "/v1/jobs/job_EfVwqi7Ji667ZVZJ8GCZFG/files/pdf",
+        "eps": "/v1/jobs/job_EfVwqi7Ji667ZVZJ8GCZFG/files/eps",
+        "png": "/v1/jobs/job_EfVwqi7Ji667ZVZJ8GCZFG/files/png",
+        "zip": "/v1/jobs/job_EfVwqi7Ji667ZVZJ8GCZFG/files/zip"
+      },
+      "sketch_options": null,
+      "error": null
+    }
+  ],
+  "next_cursor": "MTc5ODEwMTk2NTpqb2JfRWZWd3FpN0ppNjY3WlZaSjhHQ1pGRw"
+}
+```
+
+The next page, sent with the same filters and the cursor. Here the list ends, so `next_cursor` is `null`. The job created without the header is not in either page:
+
+```bash
+curl -s "localhost:8002/v1/jobs?limit=2&cursor=MTc5ODEwMTk2NTpqb2JfRWZWd3FpN0ppNjY3WlZaSjhHQ1pGRw" -H "X-Client-Id: zGNGkOZM9emOsKKC0CqBFg"
+```
+
+```json
+{
+  "items": [
+    {
+      "id": "job_CPRe6WK9tkauwIxQJiNT6l",
+      "url": "/v1/jobs/job_CPRe6WK9tkauwIxQJiNT6l",
+      "events_url": "/v1/jobs/job_CPRe6WK9tkauwIxQJiNT6l/events",
+      "type": "sketch",
+      "status": "succeeded",
+      "stage": "done",
+      "progress": 100,
+      "created_at": "2026-12-24T08:46:05Z",
+      "started_at": "2026-12-24T08:46:06Z",
+      "finished_at": "2026-12-24T08:46:11Z",
+      "expires_at": "2026-12-25T08:46:05Z",
+      "source": {
+        "type": "upload",
+        "upload_id": "upl_dbfIPTcSoSoHB81xOm2M1H",
+        "sketch_option_id": null
+      },
+      "files": null,
+      "sketch_options": 3,
+      "error": null
+    },
+    {
+      "id": "job_yT4m4mhfofxgqmglT7Fy87",
+      "url": "/v1/jobs/job_yT4m4mhfofxgqmglT7Fy87",
+      "events_url": "/v1/jobs/job_yT4m4mhfofxgqmglT7Fy87/events",
+      "type": "vector",
+      "status": "succeeded",
+      "stage": "done",
+      "progress": 100,
+      "created_at": "2026-12-24T08:45:59Z",
+      "started_at": "2026-12-24T08:46:20Z",
+      "finished_at": "2026-12-24T08:46:45Z",
+      "expires_at": "2026-12-25T08:45:59Z",
+      "source": {
+        "type": "upload",
+        "upload_id": "upl_dbfIPTcSoSoHB81xOm2M1H",
+        "sketch_option_id": null
+      },
+      "files": {
+        "svg": "/v1/jobs/job_yT4m4mhfofxgqmglT7Fy87/files/svg",
+        "pdf": "/v1/jobs/job_yT4m4mhfofxgqmglT7Fy87/files/pdf",
+        "eps": "/v1/jobs/job_yT4m4mhfofxgqmglT7Fy87/files/eps",
+        "png": "/v1/jobs/job_yT4m4mhfofxgqmglT7Fy87/files/png",
+        "zip": "/v1/jobs/job_yT4m4mhfofxgqmglT7Fy87/files/zip"
+      },
+      "sketch_options": null,
+      "error": null
+    }
+  ],
+  "next_cursor": null
+}
+```
+
+Running jobs: `?status=queued&status=running` while the jobs were still in progress (the real answer listed four items, a running sketch job and three queued vector jobs; this shows the running one and one queued one, the others have the same shape):
+
+```bash
+curl -si "localhost:8002/v1/jobs?status=queued&status=running" -H "X-Client-Id: zGNGkOZM9emOsKKC0CqBFg"
+```
+
+```json
+{
+  "items": [
+    {
+      "id": "job_CPRe6WK9tkauwIxQJiNT6l",
+      "url": "/v1/jobs/job_CPRe6WK9tkauwIxQJiNT6l",
+      "events_url": "/v1/jobs/job_CPRe6WK9tkauwIxQJiNT6l/events",
+      "type": "sketch",
+      "status": "running",
+      "stage": "generating",
+      "progress": 10,
+      "created_at": "2026-12-24T08:46:05Z",
+      "started_at": "2026-12-24T08:46:06Z",
+      "finished_at": null,
+      "expires_at": "2026-12-25T08:46:05Z",
+      "source": {
+        "type": "upload",
+        "upload_id": "upl_dbfIPTcSoSoHB81xOm2M1H",
+        "sketch_option_id": null
+      },
+      "files": null,
+      "sketch_options": null,
+      "error": null
+    },
+    {
+      "id": "job_ygp6e9UkNVKUNKVatrNrhd",
+      "url": "/v1/jobs/job_ygp6e9UkNVKUNKVatrNrhd",
+      "events_url": "/v1/jobs/job_ygp6e9UkNVKUNKVatrNrhd/events",
+      "type": "vector",
+      "status": "queued",
+      "stage": null,
+      "progress": 0,
+      "created_at": "2026-12-24T08:46:05Z",
+      "started_at": null,
+      "finished_at": null,
+      "expires_at": "2026-12-25T08:46:05Z",
+      "source": {
+        "type": "upload",
+        "upload_id": "upl_dbfIPTcSoSoHB81xOm2M1H",
+        "sketch_option_id": null
+      },
+      "files": null,
+      "sketch_options": null,
+      "error": null
+    }
+  ],
+  "next_cursor": null
+}
+```
+
+A different client id gets an empty list, `200`: `{"items":[],"next_cursor":null}`.
+
+### Errors
+
+- **400** `invalid_cursor` (`?cursor=garbage`):
+
+```json
+{
+  "type": "https://flat2vector.app/errors/invalid_cursor",
+  "title": "Invalid cursor",
+  "status": 400,
+  "code": "invalid_cursor",
+  "detail": "The cursor is not valid. Start again without it.",
+  "request_id": "req_FZV5RTYzbTcJ2WNZXd5t0j"
+}
+```
+
+- **422** `validation_error` for a missing `X-Client-Id` header (a malformed one has the same `loc`):
+
+```json
+{
+  "type": "https://flat2vector.app/errors/validation_error",
+  "title": "Validation error",
+  "status": 422,
+  "code": "validation_error",
+  "detail": "The request is not valid.",
+  "request_id": "req_YzRfvtEUvyc6cOHz8yxpd2",
+  "errors": [
+    {
+      "loc": [
+        "header",
+        "X-Client-Id"
+      ],
+      "msg": "Field required",
+      "type": "missing"
+    }
+  ]
+}
+```
+
+- **422** `validation_error` for bad query values (`?limit=0&status=done`):
+
+```json
+{
+  "type": "https://flat2vector.app/errors/validation_error",
+  "title": "Validation error",
+  "status": 422,
+  "code": "validation_error",
+  "detail": "The request is not valid.",
+  "request_id": "req_45p5XWYAz4NydVSdgNULPq",
+  "errors": [
+    {
+      "loc": [
+        "query",
+        "status",
+        0
+      ],
+      "msg": "Input should be 'queued', 'running', 'succeeded', 'failed' or 'canceled'",
+      "type": "literal_error"
+    },
+    {
+      "loc": [
+        "query",
+        "limit"
+      ],
+      "msg": "Input should be greater than or equal to 1",
+      "type": "greater_than_equal"
+    }
+  ]
+}
+```
+
+- **429** `rate_limited`: counts against the shared `reads` limit (120 a minute).
+
+**Live updates.** There is no stream for the whole list. For each active job on screen open its `events_url` (Server-Sent Events, usually one or two) and reload the first page of the list when one ends. Or poll `GET /v1/jobs?status=queued&status=running` no more often than every 5 seconds, and only while it returns items; every poll counts as one read against the 120 a minute limit.
 
 ## GET /v1/jobs/{job_id}
 
@@ -1045,3 +1351,4 @@ curl -s localhost:8002/v1/config
 | post-B8 | New setting `R2_PUBLIC_ENDPOINT`: the host used in signed links (`preview_url`, `image_url`, file redirects) so a browser can open them. The dev compose now publishes MinIO on port 9000. No endpoint or response-shape change |
 | post-B8 (steps) | New vector stages `loading_source`, `starting_vectorizer` and `saving_files`; `error.stage` on every failed job; job error codes `storage_unavailable` and `vectorizer_unavailable`. Files are now stored only after every export has worked (an export failure leaves no files). No endpoint, request or database change. The cancel example's swept-job body was edited to add `"stage": null`, not recaptured; the other new examples come from a real run |
 | post-B8 (limits) | Longer vector time limits for slower servers: the vectoriser may run 300 s (was 140 s) before `vectorize_timeout`; the Celery soft/hard limits are 310 s / 330 s (were 150 s / 180 s), so `worker_timeout` for a vector job is now 330 s plus 60 s; `CELERY_VISIBILITY_TIMEOUT_S` defaults to 360 s (was 210 s). The vector worker runs one job at a time by default (`VECTOR_CONCURRENCY`, default 1, was 2). No endpoint, field or error-code change |
+| post-B8 (history) | `GET /v1/jobs`: the calling client's jobs, newest first, filterable by `status`, `type` and creation time, paged with `next_cursor`. Optional `X-Client-Id` header on `POST /v1/vector-jobs` and `POST /v1/sketch-jobs` (required on the list). New error code `invalid_cursor`. Migration `0006` (`jobs.client_id_hash` and an index; existing jobs have no owner and are not listed). No change to existing response shapes. History covers the 24 h job lifetime; retention is unchanged. The examples come from a real run against the local compose stack (fake sketch generator) |

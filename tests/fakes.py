@@ -11,7 +11,7 @@ from typing import Any, Self
 from fastapi import FastAPI
 
 from app.container import get_ai_budget, get_rate_limiter
-from app.features.jobs.domain import Job, JobType, ProgressEvent
+from app.features.jobs.domain import Job, JobListQuery, JobType, ProgressEvent
 from app.features.jobs.ports import DuplicateIdempotencyKey, ProgressCallback, ProgressSubscription
 from app.features.jobs.state_machine import JobStatus
 from app.features.sketch_jobs.adapters.fake import render_fake_sketch
@@ -238,6 +238,21 @@ class InMemoryJobRepository:
         ]
         found.sort(key=lambda j: j.started_at or cutoff)
         return [copy.deepcopy(j) for j in found[:limit]]
+
+    async def list_for_client(self, query: JobListQuery, fetch: int) -> list[Job]:
+        found = [
+            j
+            for j in self._store.jobs.values()
+            if j.client_id_hash == query.client_id_hash
+            and j.expires_at > query.now
+            and (not query.statuses or j.status in query.statuses)
+            and (query.type is None or j.type is query.type)
+            and (query.created_after is None or j.created_at >= query.created_after)
+            and (query.created_before is None or j.created_at < query.created_before)
+            and (query.after is None or (j.created_at, j.id) < (query.after.created_at, query.after.id))
+        ]
+        found.sort(key=lambda j: (j.created_at, j.id), reverse=True)
+        return [copy.deepcopy(j) for j in found[:fetch]]
 
     async def find_by_idempotency(self, client_ip_hash: str, key: str) -> Job | None:
         if self._store.hide_idempotency_once:

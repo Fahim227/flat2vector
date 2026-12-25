@@ -1,9 +1,10 @@
 import contextlib
 from collections.abc import AsyncIterator
-from typing import Annotated
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Header, Request
+from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import RedirectResponse, StreamingResponse
+from pydantic import AwareDatetime
 
 from app.container import (
     get_job_cancel_service,
@@ -11,13 +12,46 @@ from app.container import (
     get_job_query_service,
     limit_reads,
 )
-from app.features.jobs.schemas import JobOut, ProgressEventOut
+from app.features.jobs.domain import LIST_LIMIT_DEFAULT, LIST_LIMIT_MAX, JobType
+from app.features.jobs.schemas import JobListOut, JobOut, ProgressEventOut
 from app.features.jobs.service import JobCancelService, JobEventsService, JobQueryService
+from app.features.jobs.state_machine import JobStatus
+from app.shared.http.client_id import client_id_hash
 from app.shared.http.problem import ProblemOut
 
 router = APIRouter(tags=["jobs"])
 
 PROBLEM = {"model": ProblemOut, "content": {"application/problem+json": {}}}
+
+
+@router.get(
+    "/jobs",
+    response_model=JobListOut,
+    responses={400: PROBLEM, 422: PROBLEM, 429: PROBLEM},
+    dependencies=[Depends(limit_reads)],
+)
+async def list_jobs(
+    owner: Annotated[str, Depends(client_id_hash)],
+    svc: Annotated[JobQueryService, Depends(get_job_query_service)],
+    status: Annotated[
+        list[Literal["queued", "running", "succeeded", "failed", "canceled"]] | None, Query()
+    ] = None,
+    type: Annotated[Literal["vector", "sketch"] | None, Query()] = None,
+    created_after: Annotated[AwareDatetime | None, Query()] = None,
+    created_before: Annotated[AwareDatetime | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=LIST_LIMIT_MAX)] = LIST_LIMIT_DEFAULT,
+    cursor: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
+) -> JobListOut:
+    page = await svc.list(
+        client_id_hash=owner,
+        statuses=frozenset(JobStatus(s) for s in status) if status else None,
+        type=JobType(type) if type is not None else None,
+        created_after=created_after,
+        created_before=created_before,
+        limit=limit,
+        cursor=cursor,
+    )
+    return JobListOut.from_page(page)
 
 
 @router.get(
