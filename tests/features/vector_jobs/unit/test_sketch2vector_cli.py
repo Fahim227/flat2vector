@@ -18,8 +18,10 @@ from app.features.vector_jobs.adapters.sketch2vector_cli import (
     parse_summary,
 )
 from app.features.vector_jobs.domain import (
+    VECTORIZER_OUT_OF_MEMORY,
     ExportFormat,
     VectorizeFailed,
+    VectorizerOutOfMemory,
     VectorizerUnavailable,
     VectorizeTimeout,
     VectorOptions,
@@ -261,8 +263,8 @@ async def test_crash_mid_run_logs_the_step_and_stderr(tmp_path: Path) -> None:
     assert "boom at centre lines" in str(entry["stderr_tail"])
 
 
-async def test_killed_script_logs_the_signal(tmp_path: Path) -> None:
-    with structlog.testing.capture_logs() as logs, pytest.raises(VectorizeFailed):
+async def test_killed_script_is_out_of_memory_and_logs_the_signal(tmp_path: Path) -> None:
+    with structlog.testing.capture_logs() as logs, pytest.raises(VectorizerOutOfMemory) as exc_info:
         await Sketch2VectorCli(write_script(tmp_path, "killed")).vectorize(
             b"x", "jpg", VectorOptions(), Recorder()
         )
@@ -270,6 +272,8 @@ async def test_killed_script_logs_the_signal(tmp_path: Path) -> None:
     assert entry["returncode"] == -9
     assert entry["signal"] == 9
     assert entry["last_stage"] == "ink"
+    assert exc_info.value.code == "vectorizer_out_of_memory"
+    assert exc_info.value.message == VECTORIZER_OUT_OF_MEMORY
 
 
 async def test_timeout_is_logged_with_the_last_step(tmp_path: Path) -> None:

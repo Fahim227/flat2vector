@@ -30,6 +30,9 @@ VECTOR_STAGE_MESSAGES: Mapping[str, str] = {  # pipeline order
 SOURCE_LOAD_FAILED = "The image could not be loaded from storage. Please try again."
 RESULT_SAVE_FAILED = "The result files could not be saved. Please try again."
 VECTORIZER_UNAVAILABLE = "The vectoriser could not be started on the server."
+VECTORIZER_OUT_OF_MEMORY = (
+    "The server ran out of memory while converting this image. Please try again in a few minutes."
+)
 
 
 class ExportFormat(StrEnum):
@@ -215,6 +218,14 @@ class VectorizerUnavailable(DomainError):
     code = "vectorizer_unavailable"
     title = "Vectoriser unavailable"
     status = 500
+
+
+class VectorizerOutOfMemory(DomainError):
+    """The vectoriser was killed with SIGKILL from outside (in practice the kernel OOM killer)."""
+
+    code = "vectorizer_out_of_memory"
+    title = "Server out of memory"
+    status = 503
 
 
 def result_prefix(job_id: str) -> str:

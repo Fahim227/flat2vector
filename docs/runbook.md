@@ -21,6 +21,8 @@ How to run the API on one server. Every command below is meant to be run from th
 | `prometheus`, `blackbox` | profile `monitoring` | Optional |
 | `minio`, `createbucket` | profile `local-r2` | Local stand-in for R2. Never on a real server |
 
+The single-server stack started from `docker-compose.yml` (what the GitHub deploy runs) differs: one `worker` serves `ai,maintenance` and runs beat inside it (`celery worker -B`), so there is no `beat` container; never run a second `worker`. The deploy uses `--remove-orphans` so a removed service does not keep running.
+
 Settings live in `.env.prod` (copy `.env.example`; never commit it; set `ENV=production`, `SITE_ADDRESS`, `POSTGRES_PASSWORD`, real `R2_*`, `GEMINI_API_KEY` or `AI_ENABLED=false`, `CORS_ORIGINS=<web app origin>`). `ENV_FILE=<path>` selects another file.
 
 Third-party images are pinned by tag and digest, taken from `docker image inspect` on the machine that pulled them. App images are `flat2vector-api:<TAG>`; set `REGISTRY=ghcr.io/you/` (trailing slash) in the environment when the images live in a registry.
@@ -90,7 +92,8 @@ Look for `job_failed` / `job_failed_unexpectedly` (`code`, `stage`, `progress`, 
 | `source_not_found` | `loading_source` | Source expired or object gone | `job_failed` |
 | `vectorizer_unavailable` | `starting_vectorizer` | `/tmp` not writable or full; script missing (`VECTORIZER_SCRIPT`); interpreter cannot be spawned | `vectorizer_start_failed reason=workspace` / `script_missing` / `spawn` |
 | `vectorize_failed` | `starting_vectorizer` | The script died before its first step: usually an import error (cv2, numpy, skimage) | `vectorizer_failed`, `ImportError` in `stderr_tail` |
-| `vectorize_failed` | `ink` ... `writing` | The script crashed in that step; `returncode=-9` / `signal=9` means it was killed (often out of memory) | `vectorizer_failed returncode=... last_stage=...` |
+| `vectorize_failed` | `ink` ... `writing` | The script crashed in that step | `vectorizer_failed returncode=... last_stage=...` |
+| `vectorizer_out_of_memory` | `ink` ... `writing` (usually `stitching`) | The script was killed with SIGKILL from outside: the kernel OOM killer. Confirm with `dmesg -T \| grep -i "killed process"` (python, uid 10001). Free memory or add swap | `vectorizer_failed returncode=-9 signal=9` |
 | `vectorize_timeout` | the step it was in | Slower than 300 s | `vectorizer_timeout last_stage=...` |
 | `export_failed` | `exporting` | libcairo or poppler problem | `export_failed format=...` |
 | `storage_unavailable` | `saving_files` | R2 write fails | `result_upload_failed format=... storage_key=...` |

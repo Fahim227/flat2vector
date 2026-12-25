@@ -1,5 +1,6 @@
 import asyncio
 import re
+import signal
 import sys
 import tempfile
 import time
@@ -12,8 +13,10 @@ import structlog
 from app.features.jobs.ports import ProgressCallback
 from app.features.vector_jobs.domain import (
     VECTORIZE_TIMEOUT_S,
+    VECTORIZER_OUT_OF_MEMORY,
     VECTORIZER_UNAVAILABLE,
     VectorizeFailed,
+    VectorizerOutOfMemory,
     VectorizerUnavailable,
     VectorizeTimeout,
     VectorOptions,
@@ -200,6 +203,8 @@ class Sketch2VectorCli:
                 )
                 if unreadable:
                     raise VectorizeFailed("The image could not be read by the vectoriser.")
+                if returncode == -signal.SIGKILL:  # not ours: timeout and cancel kill it before this point
+                    raise VectorizerOutOfMemory(VECTORIZER_OUT_OF_MEMORY)
                 raise VectorizeFailed("The vectoriser failed on this image.")
 
             svg = await asyncio.to_thread(out_path.read_text, "utf-8")

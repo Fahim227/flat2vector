@@ -4,7 +4,7 @@ What the API does **today**, as built. `docs/design.md` describes the target des
 
 - **Base URL (local):** `http://localhost:8002`
 - **Interactive docs:** `http://localhost:8002/docs` (Swagger), schema at `/openapi.json`. Both are **off when `ENV=production`** (404); the schema is committed as `docs/openapi.json` (regenerate with `make openapi`, a test fails when it is stale) for generating the web app's TypeScript client
-- **Last updated:** slice B8 (tag `b8`) plus the `R2_PUBLIC_ENDPOINT` setting, vector-job step reporting and longer vector time limits (post-B8), the job list `GET /v1/jobs` (post-B8) and the operator list `GET /v1/admin/jobs` (post-B8, admin jobs)
+- **Last updated:** slice B8 (tag `b8`) plus the `R2_PUBLIC_ENDPOINT` setting, vector-job step reporting and longer vector time limits (post-B8), the job list `GET /v1/jobs` (post-B8) the operator list `GET /v1/admin/jobs` (post-B8, admin jobs) and the `vectorizer_out_of_memory` job error (post-B8, memory)
 
 | Method | Path | Purpose | Since |
 | --- | --- | --- | --- |
@@ -237,6 +237,7 @@ A vector conversion runs the project's `sketch2vector_v3.py`; a sketch job asks 
 | `storage_unavailable` | The image could not be read from storage (`loading_source`) or the result files could not be written (`saving_files`); usually temporary |
 | `vectorizer_unavailable` | The server could not start the vectoriser (script missing, temporary directory not writable, interpreter not startable). A server problem, not the image |
 | `vectorize_failed` | The vectoriser exited with an error; `stage` says in which of its steps |
+| `vectorizer_out_of_memory` | The server stopped the vectoriser because it ran out of memory (the process was killed from outside). A server problem, not the image; trying again later usually works |
 | `vectorize_timeout` | The vectoriser ran longer than 300 s |
 | `export_failed` | Creating the PDF, EPS, PNG or ZIP file failed |
 | `unsupported_format` | The server has no exporter for a requested format (a server misconfiguration, not a client error) |
@@ -1443,3 +1444,4 @@ curl -s localhost:8002/v1/config
 | post-B8 (limits) | Longer vector time limits for slower servers: the vectoriser may run 300 s (was 140 s) before `vectorize_timeout`; the Celery soft/hard limits are 310 s / 330 s (were 150 s / 180 s), so `worker_timeout` for a vector job is now 330 s plus 60 s; `CELERY_VISIBILITY_TIMEOUT_S` defaults to 360 s (was 210 s). The vector worker runs one job at a time by default (`VECTOR_CONCURRENCY`, default 1, was 2). No endpoint, field or error-code change |
 | post-B8 (history) | `GET /v1/jobs`: the calling client's jobs, newest first, filterable by `status`, `type` and creation time, paged with `next_cursor`. Optional `X-Client-Id` header on `POST /v1/vector-jobs` and `POST /v1/sketch-jobs` (required on the list). New error code `invalid_cursor`. Migration `0006` (`jobs.client_id_hash` and an index; existing jobs have no owner and are not listed). No change to existing response shapes. History covers the 24 h job lifetime; retention is unchanged. The examples come from a real run against the local compose stack (fake sketch generator) |
 | post-B8 (admin jobs) | `GET /v1/admin/jobs`: every client's jobs (unowned included), same filters, pagination and item shape as `GET /v1/jobs`, protected by `Authorization: Bearer <ADMIN_API_KEY>`. New setting `ADMIN_API_KEY` (optional; unset = endpoint answers 404; at least 32 characters when `ENV=production`) and error code `401 unauthorized` (with `WWW-Authenticate: Bearer`). Shares the `reads` rate limit. No migration: the unscoped query is a scan of the 24 h job table sorted by `created_at`, which stays small. The examples come from a real run against the local compose stack |
+| post-B8 (memory) | New job error code `vectorizer_out_of_memory` (`stage` is the step it was in) for a vectoriser killed with SIGKILL from outside, which in practice is the kernel out-of-memory killer; before, it was reported as `vectorize_failed`. No endpoint, field or request change. Not captured from a real run: it needs the server to run out of memory, so it is covered by a test with a script that kills itself |

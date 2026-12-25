@@ -11,11 +11,13 @@ from app.features.vector_jobs.domain import (
     ALL_FORMATS,
     RESULT_SAVE_FAILED,
     SOURCE_LOAD_FAILED,
+    VECTORIZER_OUT_OF_MEMORY,
     VECTORIZER_UNAVAILABLE,
     ExportFailed,
     ExportFormat,
     SourceImage,
     VectorizeFailed,
+    VectorizerOutOfMemory,
     VectorizerUnavailable,
     VectorizeTimeout,
     VectorOptions,
@@ -482,6 +484,11 @@ def _env_unavailable() -> Env:
     return Env(_job(), FakeVectorizer(stages=(), raises=VectorizerUnavailable(VECTORIZER_UNAVAILABLE)))
 
 
+def _env_killed_at_stitching() -> Env:
+    stages = (("ink", 5), ("centre_lines", 15), ("stitching", 35))
+    return Env(_job(), FakeVectorizer(stages=stages, raises=VectorizerOutOfMemory(VECTORIZER_OUT_OF_MEMORY)))
+
+
 def _env_crash_at_centre_lines() -> Env:
     stages = (("ink", 5), ("centre_lines", 15))
     return Env(
@@ -524,6 +531,7 @@ def _env_vectorizer_crashes() -> Env:
         (_env_get_fails, "loading_source", 2, "storage_unavailable", SOURCE_LOAD_FAILED),
         (_env_unavailable, "starting_vectorizer", 4, "vectorizer_unavailable", VECTORIZER_UNAVAILABLE),
         (_env_crash_at_centre_lines, "centre_lines", 15, "vectorize_failed", None),
+        (_env_killed_at_stitching, "stitching", 35, "vectorizer_out_of_memory", VECTORIZER_OUT_OF_MEMORY),
         (_env_timeout_at_stitching, "stitching", 35, "vectorize_timeout", None),
         (_env_export_fails, "exporting", 90, "export_failed", None),
         (_env_exporter_missing, "exporting", 90, "unsupported_format", None),
