@@ -53,3 +53,12 @@ class ServiceUnavailable(DomainError):
     code = "service_unavailable"
     title = "Service unavailable"
     status = 503
+
+
+class Unauthorized(DomainError):
+    code = "unauthorized"
+    title = "Unauthorized"
+    status = 401
+
+    def headers(self) -> dict[str, str]:
+        return {"WWW-Authenticate": "Bearer"}

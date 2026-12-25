@@ -1,6 +1,6 @@
 # Flat to Vector — Job history and running jobs (frontend guide)
 
-**Last updated:** post-B8 (history), 2026-12-24. The full reference is [`api.md`](api.md) (section "GET /v1/jobs"); this page is the short version for the web app. The examples below are real responses from the local stack.
+**Last updated:** post-B8 (admin jobs), 2026-12-25. The full reference is [`api.md`](api.md) (section "GET /v1/jobs"); this page is the short version for the web app. The examples below are real responses from the local stack.
 
 ## What it is
 
@@ -355,3 +355,111 @@ A different client id gets an empty list, `200`: `{"items":[],"next_cursor":null
 - **429** `rate_limited`: counts against the shared `reads` limit (120 a minute).
 
 See also: [`api.md`](api.md) for every endpoint, the error table and the changelog.
+
+## Admin: all jobs
+
+`GET /v1/admin/jobs` is for the operator, not the web app. It lists **every** job on the server (all clients, plus jobs created without an `X-Client-Id` or before client ids existed), newest first, so you can see what is running or failing without opening the database. Reference: [`api.md`](api.md) (section "GET /v1/admin/jobs").
+
+### Get a key
+
+1. Generate a key: `openssl rand -hex 32` (64 hex characters). In production it must be at least 32 characters, or the API refuses to start.
+2. Put `ADMIN_API_KEY=<the key>` in the server's flat2vector `.env`, then apply it with `docker compose up -d --force-recreate api`.
+3. While `ADMIN_API_KEY` is unset or empty the endpoint answers `404` (it is off and not advertised).
+4. The key is a server secret: keep it in a password manager or the operator's shell, never in frontend code, a URL, a repository or a chat. The API never logs it.
+5. To rotate, put a new value in `.env` and run `docker compose up -d --force-recreate api`; the old key stops working at once. To switch the endpoint off, empty the value and recreate `api`.
+
+### Call it
+
+Send the key in the `Authorization` header. No `X-Client-Id` is needed.
+
+```bash
+curl -s "localhost:8002/v1/admin/jobs?limit=1&type=vector" -H "Authorization: Bearer <ADMIN_API_KEY>"
+```
+
+Parameters, all optional and identical to `GET /v1/jobs`:
+
+| Parameter | Default | Notes |
+| --- | --- | --- |
+| `status` | all | Repeat it: `status=queued&status=running` is everything active on the server |
+| `type` | both | `vector` or `sketch` |
+| `created_after` | none | ISO 8601 with offset, inclusive |
+| `created_before` | none | Same, exclusive |
+| `limit` | 20 | 1 to 100 |
+| `cursor` | none | The `next_cursor` of the previous page, sent with the same filters |
+
+Sorting, pagination, the item fields and the 24 hour retention are the same as above: newest first, `next_cursor` is `null` on the last page, expired jobs are gone. Items do not say whose job it is. The call counts as a read in the `reads` limit (120 per minute per IP).
+
+Real response (the local stack held three jobs from two clients and one unowned job, `limit=1` shows the first page):
+
+```json
+{
+  "items": [
+    {
+      "id": "job_aHVObrnVrOaRHTQaHyp1jS",
+      "url": "/v1/jobs/job_aHVObrnVrOaRHTQaHyp1jS",
+      "events_url": "/v1/jobs/job_aHVObrnVrOaRHTQaHyp1jS/events",
+      "type": "vector",
+      "status": "succeeded",
+      "stage": "done",
+      "progress": 100,
+      "created_at": "2026-12-25T05:39:31Z",
+      "started_at": "2026-12-25T05:40:08Z",
+      "finished_at": "2026-12-25T05:40:26Z",
+      "expires_at": "2026-12-26T05:39:31Z",
+      "source": {
+        "type": "upload",
+        "upload_id": "upl_oYkJ6XsikKw5msmtxQiMQA",
+        "sketch_option_id": null
+      },
+      "files": {
+        "svg": "/v1/jobs/job_aHVObrnVrOaRHTQaHyp1jS/files/svg",
+        "pdf": "/v1/jobs/job_aHVObrnVrOaRHTQaHyp1jS/files/pdf",
+        "eps": "/v1/jobs/job_aHVObrnVrOaRHTQaHyp1jS/files/eps",
+        "png": "/v1/jobs/job_aHVObrnVrOaRHTQaHyp1jS/files/png",
+        "zip": "/v1/jobs/job_aHVObrnVrOaRHTQaHyp1jS/files/zip"
+      },
+      "sketch_options": null,
+      "error": null
+    }
+  ],
+  "next_cursor": "MTc5ODE3NzE3MTpqb2JfYUhWT2JyblZyT2FSSFRRYUh5cDFqUw"
+}
+```
+
+### Errors
+
+| Status | `code` | When |
+| --- | --- | --- |
+| 401 | `unauthorized` | The header is missing or the key is wrong. The response carries `WWW-Authenticate: Bearer` |
+| 404 | `not_found` | `ADMIN_API_KEY` is not set on the server: the endpoint is off |
+| 400 | `invalid_cursor` | The `cursor` cannot be decoded |
+| 422 | `validation_error` | Bad `status`, `type`, `limit` or a datetime without offset |
+| 429 | `rate_limited` | More than 120 reads a minute (failed key attempts count too). Wait `Retry-After` seconds |
+
+`401` (real response; `WWW-Authenticate: Bearer` is a header):
+
+```json
+{
+  "type": "https://flat2vector.app/errors/unauthorized",
+  "title": "Unauthorized",
+  "status": 401,
+  "code": "unauthorized",
+  "detail": "A valid admin API key is required.",
+  "request_id": "req_uVLbGBbfgBP260HTfbzd9M"
+}
+```
+
+`404` while the key is unset:
+
+```json
+{
+  "type": "https://flat2vector.app/errors/not_found",
+  "title": "Not found",
+  "status": 404,
+  "code": "not_found",
+  "detail": "Not found",
+  "request_id": "req_Z90gmZt9cflHORbkLYA2Ws"
+}
+```
+
+`400` and `422` have the same bodies as in "Errors in practice" above.

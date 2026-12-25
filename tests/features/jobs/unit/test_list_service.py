@@ -148,3 +148,31 @@ async def test_bad_cursor_raises_without_a_repo_call() -> None:
     with pytest.raises(InvalidCursor):
         await _list(svc, cursor="!!!")
     assert spy.calls == 0
+
+
+async def test_list_all_spans_owners_and_unowned_and_skips_expired() -> None:
+    store = JobStore()
+    a = _add(store, 1, owner=OWNER)
+    b = _add(store, 2, owner="p" * 64, at=NOW + timedelta(seconds=1))
+    c = _add(store, 3, owner=None, at=NOW + timedelta(seconds=2))
+    _add(store, 4, owner=OWNER, ttl=timedelta(hours=-1))
+    svc = JobQueryService(fake_jobs_uow_factory(store), InMemoryStorage(), FakeClock(NOW))
+    page = await svc.list_all(
+        statuses=None, type=None, created_after=None, created_before=None, limit=2, cursor=None
+    )
+    assert [j.id for j in page.items] == [c.id, b.id]
+    assert page.next_cursor is not None
+    page2 = await svc.list_all(
+        statuses=None, type=None, created_after=None, created_before=None, limit=2, cursor=page.next_cursor
+    )
+    assert [j.id for j in page2.items] == [a.id]
+    assert page2.next_cursor is None
+
+
+def test_list_query_needs_exactly_one_scope() -> None:
+    from app.features.jobs.domain import JobListQuery
+
+    with pytest.raises(ValueError):
+        JobListQuery(client_id_hash=None, now=NOW, limit=1)
+    with pytest.raises(ValueError):
+        JobListQuery(client_id_hash=OWNER, now=NOW, limit=1, all_owners=True)

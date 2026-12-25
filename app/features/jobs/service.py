@@ -53,6 +53,51 @@ class JobQueryService:
         limit: int,
         cursor: str | None,
     ) -> JobPage:
+        return await self._list(
+            client_id_hash=client_id_hash,
+            all_owners=False,
+            statuses=statuses,
+            type=type,
+            created_after=created_after,
+            created_before=created_before,
+            limit=limit,
+            cursor=cursor,
+        )
+
+    async def list_all(
+        self,
+        *,
+        statuses: frozenset[JobStatus] | None,
+        type: JobType | None,
+        created_after: datetime | None,
+        created_before: datetime | None,
+        limit: int,
+        cursor: str | None,
+    ) -> JobPage:
+        """The admin view: every owner's jobs, unowned ones included."""
+        return await self._list(
+            client_id_hash=None,
+            all_owners=True,
+            statuses=statuses,
+            type=type,
+            created_after=created_after,
+            created_before=created_before,
+            limit=limit,
+            cursor=cursor,
+        )
+
+    async def _list(
+        self,
+        *,
+        client_id_hash: str | None,
+        all_owners: bool,
+        statuses: frozenset[JobStatus] | None,
+        type: JobType | None,
+        created_after: datetime | None,
+        created_before: datetime | None,
+        limit: int,
+        cursor: str | None,
+    ) -> JobPage:
         after = JobCursor.decode(cursor) if cursor is not None else None
         after_utc = created_after.astimezone(UTC) if created_after is not None else None
         before_utc = created_before.astimezone(UTC) if created_before is not None else None
@@ -60,6 +105,7 @@ class JobQueryService:
             return JobPage([], None)
         query = JobListQuery(
             client_id_hash=client_id_hash,
+            all_owners=all_owners,
             now=self._clock.now(),
             limit=limit,
             statuses=statuses,
@@ -69,7 +115,7 @@ class JobQueryService:
             after=after,
         )
         async with self._uow() as uow:
-            rows = await uow.jobs.list_for_client(query, limit + 1)
+            rows = await uow.jobs.list_jobs(query, limit + 1)
         items = rows[:limit]
         next_cursor = JobCursor(items[-1].created_at, items[-1].id).encode() if len(rows) > limit else None
         return JobPage(items, next_cursor)

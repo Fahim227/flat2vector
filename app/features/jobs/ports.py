@@ -25,9 +25,10 @@ class JobRepository(Protocol):
 
     async def find_by_idempotency(self, client_ip_hash: str, key: str) -> Job | None: ...
 
-    async def list_for_client(self, query: JobListQuery, fetch: int) -> list[Job]:
-        """Jobs with client_id_hash == query.client_id_hash, expires_at > query.now and the query's filters,
-        ordered created_at DESC, id DESC, after query.after if set; at most `fetch` rows."""
+    async def list_jobs(self, query: JobListQuery, fetch: int) -> list[Job]:
+        """Jobs with client_id_hash == query.client_id_hash (any owner, unowned included, when
+        query.all_owners), expires_at > query.now and the query's filters, ordered created_at DESC,
+        id DESC, after query.after if set; at most `fetch` rows."""
         ...
 
     async def lock_running_started_before(self, job_type: JobType, cutoff: datetime, limit: int) -> list[Job]:

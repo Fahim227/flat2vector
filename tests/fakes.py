@@ -239,11 +239,11 @@ class InMemoryJobRepository:
         found.sort(key=lambda j: j.started_at or cutoff)
         return [copy.deepcopy(j) for j in found[:limit]]
 
-    async def list_for_client(self, query: JobListQuery, fetch: int) -> list[Job]:
+    async def list_jobs(self, query: JobListQuery, fetch: int) -> list[Job]:
         found = [
             j
             for j in self._store.jobs.values()
-            if j.client_id_hash == query.client_id_hash
+            if (query.all_owners or j.client_id_hash == query.client_id_hash)
             and j.expires_at > query.now
             and (not query.statuses or j.status in query.statuses)
             and (query.type is None or j.type is query.type)

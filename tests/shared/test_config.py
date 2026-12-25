@@ -295,3 +295,36 @@ def test_r2_public_endpoint_is_optional_and_validated(env: Callable[..., None]) 
     env(DATABASE_URL=DB, REDIS_URL=REDIS, R2_PUBLIC_ENDPOINT="localhost:9000", **BASE)
     with pytest.raises(ConfigError):
         load_settings()
+
+
+def test_admin_api_key_defaults_to_none_and_empty_is_none(env: Callable[..., None]) -> None:
+    env(DATABASE_URL=DB, REDIS_URL=REDIS, **BASE)
+    assert load_settings().admin_api_key is None
+    env(DATABASE_URL=DB, REDIS_URL=REDIS, ADMIN_API_KEY="  ", **BASE)
+    assert load_settings().admin_api_key is None
+
+
+def test_short_admin_api_key_is_allowed_outside_production_and_hidden_in_repr(
+    env: Callable[..., None],
+) -> None:
+    env(DATABASE_URL=DB, REDIS_URL=REDIS, ADMIN_API_KEY="short-dev-key", **BASE)
+    s = load_settings()
+    assert s.admin_api_key is not None and s.admin_api_key.get_secret_value() == "short-dev-key"
+    assert "short-dev-key" not in repr(s)
+
+
+def test_production_requires_a_long_admin_api_key(env: Callable[..., None]) -> None:
+    env(
+        DATABASE_URL=DB, REDIS_URL=REDIS, ENV="production", AI_ENABLED="false", ADMIN_API_KEY="x" * 31, **BASE
+    )
+    with pytest.raises(ConfigError, match="ADMIN_API_KEY must be at least 32 characters"):
+        load_settings()
+    env(
+        DATABASE_URL=DB, REDIS_URL=REDIS, ENV="production", AI_ENABLED="false", ADMIN_API_KEY="x" * 32, **BASE
+    )
+    assert load_settings().admin_api_key is not None
+
+
+def test_production_without_an_admin_api_key_is_valid(env: Callable[..., None]) -> None:
+    env(DATABASE_URL=DB, REDIS_URL=REDIS, ENV="production", AI_ENABLED="false", **BASE)
+    assert load_settings().admin_api_key is None

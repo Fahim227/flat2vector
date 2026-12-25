@@ -4,7 +4,7 @@ What the API does **today**, as built. `docs/design.md` describes the target des
 
 - **Base URL (local):** `http://localhost:8002`
 - **Interactive docs:** `http://localhost:8002/docs` (Swagger), schema at `/openapi.json`. Both are **off when `ENV=production`** (404); the schema is committed as `docs/openapi.json` (regenerate with `make openapi`, a test fails when it is stale) for generating the web app's TypeScript client
-- **Last updated:** slice B8 (tag `b8`) plus the `R2_PUBLIC_ENDPOINT` setting, vector-job step reporting and longer vector time limits (post-B8), and the job list `GET /v1/jobs` (post-B8)
+- **Last updated:** slice B8 (tag `b8`) plus the `R2_PUBLIC_ENDPOINT` setting, vector-job step reporting and longer vector time limits (post-B8), the job list `GET /v1/jobs` (post-B8) and the operator list `GET /v1/admin/jobs` (post-B8, admin jobs)
 
 | Method | Path | Purpose | Since |
 | --- | --- | --- | --- |
@@ -17,6 +17,7 @@ What the API does **today**, as built. `docs/design.md` describes the target des
 | GET | `/v1/sketch-options/{option_id}` | One AI sketch with its image link | B5 |
 | POST | `/v1/vector-jobs` | Start converting an upload or an AI sketch option to SVG, PDF, EPS, PNG and ZIP | B2 |
 | GET | `/v1/jobs` | List this client's jobs: running ones and history (last 24 h) | post-B8 |
+| GET | `/v1/admin/jobs` | Operator view: every client's jobs (needs `ADMIN_API_KEY`; 404 when unset) | post-B8 |
 | GET | `/v1/jobs/{job_id}` | Poll a job's status and result | B2 |
 | GET | `/v1/jobs/{job_id}/files/{format}` | Download a finished job's file | B2 |
 | GET | `/v1/jobs/{job_id}/events` | Live job progress (Server-Sent Events) | B3 |
@@ -45,7 +46,8 @@ What the API does **today**, as built. `docs/design.md` describes the target des
 | --- | --- | --- |
 | 400 | `invalid_cursor` | `GET /v1/jobs` got a `cursor` it cannot decode. Start again without it |
 | 400 | `invalid_image` | Empty file, file can't be decoded, wrong dimensions, too many pixels |
-| 404 | `not_found` | Unknown or expired resource |
+| 401 | `unauthorized` | `GET /v1/admin/jobs` with a missing or wrong `Authorization: Bearer` key; carries `WWW-Authenticate: Bearer` |
+| 404 | `not_found` | Unknown or expired resource; also `GET /v1/admin/jobs` while `ADMIN_API_KEY` is unset |
 | 409 | `invalid_state` | Files requested before the job succeeded, or cancel of a job that already finished |
 | 409 | `idempotency_conflict` | An `Idempotency-Key` was reused with a different request, on the other job endpoint, or after its job expired |
 | 413 | `file_too_large` | File over 20 MB, or request body over 21 MB |
@@ -819,6 +821,94 @@ A different client id gets an empty list, `200`: `{"items":[],"next_cursor":null
 
 **Live updates.** There is no stream for the whole list. For each active job on screen open its `events_url` (Server-Sent Events, usually one or two) and reload the first page of the list when one ends. Or poll `GET /v1/jobs?status=queued&status=running` no more often than every 5 seconds, and only while it returns items; every poll counts as one read against the 120 a minute limit.
 
+## GET /v1/admin/jobs
+
+The operator view: lists **every** job of every client, including jobs created without an `X-Client-Id` (and jobs from before client ids existed), newest first. Same parameters, filters, cursor pagination, sort, limits and item shape (`JobSummaryOut`) as [`GET /v1/jobs`](#get-v1jobs); expired jobs are excluded the same way, so it covers the last `FILE_TTL_HOURS` (24 h). `X-Client-Id` is not needed and is ignored. Operator guide with setup steps: [`api-jobs-history.md`](api-jobs-history.md#admin-all-jobs).
+
+**Auth.** `Authorization: Bearer <ADMIN_API_KEY>`, compared in constant time (`hmac.compare_digest`). New setting `ADMIN_API_KEY` (optional, no default, secret): unset or empty means the endpoint is off and answers `404 not_found`; with `ENV=production` a set key must be at least 32 characters or the API does not start. Generate one with `openssl rand -hex 32`. The key is never logged. The endpoint is meant for tools such as `curl`, not for the browser app (it is not in the web app's flow and the key must never ship in frontend code). It uses the shared `reads` rate limit (120 per minute per IP), counted before the key is checked, so wrong guesses count too; while the endpoint is off nothing is counted.
+
+Order of checks: `404` (feature off), then `429`, then `401`, then `422` / `400` for the query.
+
+| Parameter | In | Notes |
+| --- | --- | --- |
+| `Authorization` | header | `Bearer <ADMIN_API_KEY>`, required |
+| `status`, `type`, `created_after`, `created_before`, `limit`, `cursor` | query | Exactly as in `GET /v1/jobs` (resend the same filters with a `cursor`) |
+
+Items carry no owner field: the client id is only stored as a hash and is not shown.
+
+**Errors:** 401 `unauthorized` (with `WWW-Authenticate: Bearer`), 404 `not_found` (key not configured), 400 `invalid_cursor`, 422 `validation_error`, 429 `rate_limited`.
+
+### Examples (real run against the local stack)
+
+Three vector jobs were created, one for each of two client ids and one without `X-Client-Id`. `<ADMIN_API_KEY>` stands for the key.
+
+```bash
+curl -s "localhost:8002/v1/admin/jobs?limit=1&type=vector" -H "Authorization: Bearer <ADMIN_API_KEY>"
+```
+
+```json
+{
+  "items": [
+    {
+      "id": "job_aHVObrnVrOaRHTQaHyp1jS",
+      "url": "/v1/jobs/job_aHVObrnVrOaRHTQaHyp1jS",
+      "events_url": "/v1/jobs/job_aHVObrnVrOaRHTQaHyp1jS/events",
+      "type": "vector",
+      "status": "succeeded",
+      "stage": "done",
+      "progress": 100,
+      "created_at": "2026-12-25T05:39:31Z",
+      "started_at": "2026-12-25T05:40:08Z",
+      "finished_at": "2026-12-25T05:40:26Z",
+      "expires_at": "2026-12-26T05:39:31Z",
+      "source": {
+        "type": "upload",
+        "upload_id": "upl_oYkJ6XsikKw5msmtxQiMQA",
+        "sketch_option_id": null
+      },
+      "files": {
+        "svg": "/v1/jobs/job_aHVObrnVrOaRHTQaHyp1jS/files/svg",
+        "pdf": "/v1/jobs/job_aHVObrnVrOaRHTQaHyp1jS/files/pdf",
+        "eps": "/v1/jobs/job_aHVObrnVrOaRHTQaHyp1jS/files/eps",
+        "png": "/v1/jobs/job_aHVObrnVrOaRHTQaHyp1jS/files/png",
+        "zip": "/v1/jobs/job_aHVObrnVrOaRHTQaHyp1jS/files/zip"
+      },
+      "sketch_options": null,
+      "error": null
+    }
+  ],
+  "next_cursor": "MTc5ODE3NzE3MTpqb2JfYUhWT2JyblZyT2FSSFRRYUh5cDFqUw"
+}
+```
+
+Without the key (a wrong key gives the same body), `401` with the header `www-authenticate: Bearer`:
+
+```json
+{
+  "type": "https://flat2vector.app/errors/unauthorized",
+  "title": "Unauthorized",
+  "status": 401,
+  "code": "unauthorized",
+  "detail": "A valid admin API key is required.",
+  "request_id": "req_uVLbGBbfgBP260HTfbzd9M"
+}
+```
+
+While `ADMIN_API_KEY` is unset (same request, key header sent anyway), `404`:
+
+```json
+{
+  "type": "https://flat2vector.app/errors/not_found",
+  "title": "Not found",
+  "status": 404,
+  "code": "not_found",
+  "detail": "Not found",
+  "request_id": "req_Z90gmZt9cflHORbkLYA2Ws"
+}
+```
+
+With no `limit`, the same call returned all three jobs, one per owner kind (two owners and one unowned), newest first.
+
 ## GET /v1/jobs/{job_id}
 
 ```bash
@@ -1352,3 +1442,4 @@ curl -s localhost:8002/v1/config
 | post-B8 (steps) | New vector stages `loading_source`, `starting_vectorizer` and `saving_files`; `error.stage` on every failed job; job error codes `storage_unavailable` and `vectorizer_unavailable`. Files are now stored only after every export has worked (an export failure leaves no files). No endpoint, request or database change. The cancel example's swept-job body was edited to add `"stage": null`, not recaptured; the other new examples come from a real run |
 | post-B8 (limits) | Longer vector time limits for slower servers: the vectoriser may run 300 s (was 140 s) before `vectorize_timeout`; the Celery soft/hard limits are 310 s / 330 s (were 150 s / 180 s), so `worker_timeout` for a vector job is now 330 s plus 60 s; `CELERY_VISIBILITY_TIMEOUT_S` defaults to 360 s (was 210 s). The vector worker runs one job at a time by default (`VECTOR_CONCURRENCY`, default 1, was 2). No endpoint, field or error-code change |
 | post-B8 (history) | `GET /v1/jobs`: the calling client's jobs, newest first, filterable by `status`, `type` and creation time, paged with `next_cursor`. Optional `X-Client-Id` header on `POST /v1/vector-jobs` and `POST /v1/sketch-jobs` (required on the list). New error code `invalid_cursor`. Migration `0006` (`jobs.client_id_hash` and an index; existing jobs have no owner and are not listed). No change to existing response shapes. History covers the 24 h job lifetime; retention is unchanged. The examples come from a real run against the local compose stack (fake sketch generator) |
+| post-B8 (admin jobs) | `GET /v1/admin/jobs`: every client's jobs (unowned included), same filters, pagination and item shape as `GET /v1/jobs`, protected by `Authorization: Bearer <ADMIN_API_KEY>`. New setting `ADMIN_API_KEY` (optional; unset = endpoint answers 404; at least 32 characters when `ENV=production`) and error code `401 unauthorized` (with `WWW-Authenticate: Bearer`). Shares the `reads` rate limit. No migration: the unscoped query is a scan of the 24 h job table sorted by `created_at`, which stays small. The examples come from a real run against the local compose stack |

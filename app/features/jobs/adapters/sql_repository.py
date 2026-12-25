@@ -129,10 +129,10 @@ class SqlJobRepository:
         ).scalar_one_or_none()
         return _to_domain(row) if row is not None else None
 
-    async def list_for_client(self, query: JobListQuery, fetch: int) -> list[Job]:
-        stmt = select(JobRow).where(
-            JobRow.client_id_hash == query.client_id_hash, JobRow.expires_at > query.now
-        )
+    async def list_jobs(self, query: JobListQuery, fetch: int) -> list[Job]:
+        stmt = select(JobRow).where(JobRow.expires_at > query.now)
+        if not query.all_owners:
+            stmt = stmt.where(JobRow.client_id_hash == query.client_id_hash)
         if query.statuses:
             stmt = stmt.where(JobRow.status.in_([s.value for s in query.statuses]))
         if query.type is not None:

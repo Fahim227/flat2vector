@@ -16,6 +16,7 @@ from app.features.jobs.domain import LIST_LIMIT_DEFAULT, LIST_LIMIT_MAX, JobType
 from app.features.jobs.schemas import JobListOut, JobOut, ProgressEventOut
 from app.features.jobs.service import JobCancelService, JobEventsService, JobQueryService
 from app.features.jobs.state_machine import JobStatus
+from app.shared.http.admin_auth import admin_enabled, require_admin_key
 from app.shared.http.client_id import client_id_hash
 from app.shared.http.problem import ProblemOut
 
@@ -44,6 +45,35 @@ async def list_jobs(
 ) -> JobListOut:
     page = await svc.list(
         client_id_hash=owner,
+        statuses=frozenset(JobStatus(s) for s in status) if status else None,
+        type=JobType(type) if type is not None else None,
+        created_after=created_after,
+        created_before=created_before,
+        limit=limit,
+        cursor=cursor,
+    )
+    return JobListOut.from_page(page)
+
+
+@router.get(
+    "/admin/jobs",
+    response_model=JobListOut,
+    responses={400: PROBLEM, 401: PROBLEM, 404: PROBLEM, 422: PROBLEM, 429: PROBLEM},
+    # Order matters: 404 (feature off) first, then the read limit (bounds key guessing), then the key.
+    dependencies=[Depends(admin_enabled), Depends(limit_reads), Depends(require_admin_key)],
+)
+async def list_all_jobs(
+    svc: Annotated[JobQueryService, Depends(get_job_query_service)],
+    status: Annotated[
+        list[Literal["queued", "running", "succeeded", "failed", "canceled"]] | None, Query()
+    ] = None,
+    type: Annotated[Literal["vector", "sketch"] | None, Query()] = None,
+    created_after: Annotated[AwareDatetime | None, Query()] = None,
+    created_before: Annotated[AwareDatetime | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=LIST_LIMIT_MAX)] = LIST_LIMIT_DEFAULT,
+    cursor: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
+) -> JobListOut:
+    page = await svc.list_all(
         statuses=frozenset(JobStatus(s) for s in status) if status else None,
         type=JobType(type) if type is not None else None,
         created_after=created_after,

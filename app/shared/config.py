@@ -33,6 +33,10 @@ class Settings(BaseSettings):
     r2_access_key_id: str | None = None
     r2_secret_access_key: SecretStr | None = None
     ip_hash_secret: SecretStr = Field(description="HMAC-SHA256 secret for client IPs, >= 32 characters")
+    admin_api_key: SecretStr | None = Field(
+        None,
+        description="Bearer key for GET /v1/admin/jobs; empty = endpoint off (404); >= 32 chars in prod",
+    )
     file_ttl_hours: int = Field(24, ge=0, description="Hours until uploads and job results expire")
     local_storage_dir: Path = Field(
         Path("/tmp/flat2vector-storage"),
@@ -109,6 +113,13 @@ class Settings(BaseSettings):
             return None
         return value
 
+    @field_validator("admin_api_key", mode="before")
+    @classmethod
+    def _empty_admin_api_key_is_none(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
     @field_validator("sentry_dsn", mode="before")
     @classmethod
     def _empty_sentry_dsn_is_none(cls, value: Any) -> Any:
@@ -127,6 +138,16 @@ class Settings(BaseSettings):
     def _no_wildcard_cors_in_production(self) -> "Settings":
         if self.env == "production" and "*" in self.cors_origins:
             raise ValueError("CORS_ORIGINS must list explicit origins, not *, when ENV=production")
+        return self
+
+    @model_validator(mode="after")
+    def _long_admin_key_in_production(self) -> "Settings":
+        if (
+            self.env == "production"
+            and self.admin_api_key is not None
+            and len(self.admin_api_key.get_secret_value()) < 32
+        ):
+            raise ValueError("ADMIN_API_KEY must be at least 32 characters when ENV=production")
         return self
 
     @model_validator(mode="after")

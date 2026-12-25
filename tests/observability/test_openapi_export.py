@@ -17,7 +17,7 @@ def test_committed_openapi_json_matches_the_app() -> None:
 def test_the_schema_lists_the_public_endpoints_and_no_metrics() -> None:
     schema = json.loads(SCHEMA.read_text())
     assert schema["info"]["title"] == "Flat to Vector API"
-    assert len(schema["paths"]) == 13
+    assert len(schema["paths"]) == 14
     assert "/metrics" not in schema["paths"]
     assert "/v1/jobs/{job_id}/cancel" in schema["paths"]
     assert "/v1/jobs" in schema["paths"]

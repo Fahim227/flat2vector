@@ -282,7 +282,7 @@ def _owned(upload_id: str, *, owner: str | None = OWNER, at: datetime = NOW, **k
     return job
 
 
-def _query(owner: str = OWNER, **kw: object) -> JobListQuery:
+def _query(owner: str | None = OWNER, **kw: object) -> JobListQuery:
     args: dict[str, object] = {"client_id_hash": owner, "now": NOW, "limit": 20}
     args.update(kw)
     return JobListQuery(**args)  # type: ignore[arg-type]
@@ -290,7 +290,7 @@ def _query(owner: str = OWNER, **kw: object) -> JobListQuery:
 
 async def _list(factory: async_sessionmaker[AsyncSession], query: JobListQuery, fetch: int = 50) -> list[Job]:
     async with SqlJobsUnitOfWork(factory) as uow:
-        return await uow.jobs.list_for_client(query, fetch)
+        return await uow.jobs.list_jobs(query, fetch)
 
 
 async def test_client_id_hash_round_trip_survives_saves(
@@ -361,3 +361,25 @@ async def test_list_keyset_across_equal_created_at_and_fetch(
     cursor = JobCursor(NOW, expected[2])
     rest = await _list(session_factory, _query(o, after=cursor), fetch=10)
     assert [j.id for j in rest] == expected[3:]
+
+
+async def test_list_all_owners_includes_unowned_and_filters(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    upload_id = await _upload(session_factory)
+    owned = _owned(upload_id, owner=_owner(), at=NOW)
+    other = _owned(upload_id, owner=_owner(), at=NOW + timedelta(seconds=1), status=JobStatus.RUNNING)
+    unowned = _owned(upload_id, owner=None, at=NOW + timedelta(seconds=2))
+    expired = _owned(upload_id, owner=None, at=NOW - timedelta(hours=24))  # expires_at == now
+    for job in (owned, other, unowned, expired):
+        await _commit(session_factory, job)
+    ids = {owned.id, other.id, unowned.id}
+    found = await _list(session_factory, _query(None, all_owners=True, created_after=NOW))
+    assert [j.id for j in found if j.id in ids] == [unowned.id, other.id, owned.id]
+    assert expired.id not in {j.id for j in found}
+    running = await _list(
+        session_factory, _query(None, all_owners=True, statuses=frozenset({JobStatus.RUNNING}))
+    )
+    assert other.id in {j.id for j in running} and unowned.id not in {j.id for j in running}
+    first = await _list(session_factory, _query(None, all_owners=True, created_after=NOW), fetch=1)
+    assert [j.id for j in first] == [unowned.id]

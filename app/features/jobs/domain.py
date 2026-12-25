@@ -202,7 +202,9 @@ class JobCursor:
 
 @dataclass(frozen=True)
 class JobListQuery:
-    client_id_hash: str
+    """Exactly one scope: one client (client_id_hash) or every owner (all_owners, the admin view)."""
+
+    client_id_hash: str | None
     now: datetime
     limit: int  # rows to return (the repository is asked for limit + 1)
     statuses: frozenset[JobStatus] | None = None
@@ -210,6 +212,11 @@ class JobListQuery:
     created_after: datetime | None = None  # inclusive
     created_before: datetime | None = None  # exclusive
     after: JobCursor | None = None
+    all_owners: bool = False
+
+    def __post_init__(self) -> None:
+        if self.all_owners == (self.client_id_hash is not None):
+            raise ValueError("a job list is scoped to a client_id_hash or to all_owners, not both or neither")
 
 
 @dataclass(frozen=True)
